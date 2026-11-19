@@ -1,0 +1,329 @@
+//! 生成到 workspace 里的文本资产：
+//!
+//! * `AGENTS.md` —— 角色指导模板，**显式声明"发现 ≠ 授权"**；
+//! * `.woohaa/canvas.md` —— `woohaa-canvas` 命令参考；
+//! * `.woohaa/bin/woohaa-canvas` —— 转发到 `woohaa3-cli canvas "$@"` 的 0755 shell wrapper。
+
+use std::fmt::Write as _;
+
+use crate::layout::WorkspaceLayout;
+use crate::manifest::WorkspaceManifest;
+
+/// 一个角色的指导文本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleGuidance {
+    /// 角色标识。
+    pub role: &'static str,
+    /// 一句话职责。
+    pub headline: &'static str,
+    /// 细节指导（多行）。
+    pub body: &'static str,
+}
+
+/// 通用（未知角色）指导，同时也是所有角色共享的基线。
+pub const GENERIC_ROLE_GUIDANCE: RoleGuidance = RoleGuidance {
+    role: "worker",
+    headline: "在受控 canvas workspace 中完成被授权的任务。",
+    body: "\
+- 只使用 manifest 中 `tool_scope` 明确授予的能力；scope 之外的资源必须向 owner 申请。\n\
+- 中间草稿写入 `runs/<run_key>/drafts/`，待发布媒体写入 `runs/<run_key>/media-staging/`。\n\
+- 需要与其他协作者交换文件时使用 `shared/`，不要越出 canvas 根目录。\n\
+- 所有跨边界调用走 `.woohaa/bin/woohaa-canvas`，不要绕过 manifest。",
+};
+
+/// 按角色名取指导模板；未知角色回退到 [`GENERIC_ROLE_GUIDANCE`]。
+pub fn role_guidance(role: &str) -> RoleGuidance {
+    match role {
+        "planner" => RoleGuidance {
+            role: "planner",
+            headline: "把目标拆解为可执行步骤，并把计划写入 drafts。",
+            body: "\
+- 先读 manifest 的 `tool_scope` 与 generation，再产出一份带步骤/依赖/验收标准的计划。\n\
+- 计划文件写入 `runs/<run_key>/drafts/plan.md`，不要直接发布到 `shared/`。\n\
+- 不要执行任何写入类 operation —— 计划阶段的 scope 通常只读。",
+        },
+        "worker" => GENERIC_ROLE_GUIDANCE,
+        "reviewer" => RoleGuidance {
+            role: "reviewer",
+            headline: "独立复核产物，只报告发现，不修改被审对象。",
+            body: "\
+- 审查结论写入 `runs/<run_key>/drafts/review.md`，引用具体路径与行号。\n\
+- 只读取被授权范围；不要为了验证而扩大 `tool_scope`。\n\
+- 明确区分“缺少授权”与“实现错误”两类问题。",
+        },
+        "publisher" => RoleGuidance {
+            role: "publisher",
+            headline: "把通过审查的产物从 staging 发布出去。",
+            body: "\
+- 只发布 `runs/<run_key>/media-staging/` 中已通过审查的文件。\n\
+- 发布是唯一允许跨出 drafts/staging 的阶段，但仍受 `tool_scope` 约束。\n\
+- 每次发布都要在 drafts 留下可追溯记录。",
+        },
+        _ => GENERIC_ROLE_GUIDANCE,
+    }
+}
+
+/// 渲染 `AGENTS.md`。
+///
+/// `role_guidance_override` 非空时完整替换模板 body（headline 仍取自角色模板）。
+pub fn render_agents_md(
+    manifest: &WorkspaceManifest,
+    role_guidance_override: Option<&str>,
+) -> String {
+    let role = manifest.role.as_deref().unwrap_or("worker");
+    let template = role_guidance(role);
+
+    let mut scope = String::new();
+    if manifest.tool_scope.is_empty() {
+        scope.push_str("(empty — 未授予任何能力，所有工具都必须先申请)");
+    } else {
+        for item in &manifest.tool_scope {
+            let _ = writeln!(scope, "- `{item}`");
+        }
+    }
+
+    let body = role_guidance_override.unwrap_or(template.body);
+
+    format!(
+        "# Canvas Agent Guidance\n\n\
+         > **发现 ≠ 授权（Discovery is not authorization）。**\n\
+         > 在这个 workspace 里能“看到”某个工具、文件、socket 或能力，**不等于**已被授权使用它。\n\
+         > 唯一有效的授权来源是 `.woohaa/manifest.json` 中冻结的 `tool_scope`。任何 scope 之外的\n\
+         > 资源都必须通过 owner 申请，绝不能凭“它就在那里”或“我能连上”来推断授权。\n\n\
+         ## 冻结身份（只读）\n\n\
+         | 字段 | 值 |\n\
+         | --- | --- |\n\
+         | owner | `{owner}` |\n\
+         | canvas_id | `{canvas_id}` |\n\
+         | request_id | `{request_id}` |\n\
+         | run_key | `{run_key}` |\n\
+         | prepared_hash | `{prepared_hash}` |\n\
+         | generation | `{generation}` |\n\n\
+         以上字段在 workspace 生命周期内不可变。若观察到与 `.woohaa/manifest.json` 不一致的值，\n\
+         应立即停止并通过 `woohaa-canvas context` 重新确认，而不是就地修正。\n\n\
+         ## 授权范围（tool_scope）\n\n\
+         {scope}\n\
+         ## 角色：{role}\n\n\
+         {headline}\n\n\
+         {body}\n\n\
+         ## 目录约定\n\n\
+         - `runs/<run_key>/drafts/`：中间草稿。\n\
+         - `runs/<run_key>/media-staging/`：待发布媒体。\n\
+         - `shared/`：跨协作者交换。\n\
+         - `.woohaa/bin/woohaa-canvas`：唯一的 canvas 桥接入口（`woohaa3-cli canvas`）。\n",
+        owner = manifest.owner,
+        canvas_id = manifest.canvas_id,
+        request_id = manifest.request_id,
+        run_key = manifest.run_key,
+        prepared_hash = manifest.prepared_hash,
+        generation = manifest.generation,
+        role = role,
+        headline = template.headline,
+        body = body,
+    )
+}
+
+/// 渲染 `.woohaa/canvas.md`（`woohaa-canvas` 命令参考）。
+pub fn render_canvas_md() -> String {
+    "\
+# `woohaa-canvas` Command Reference
+
+`.woohaa/bin/woohaa-canvas` 是本 workspace 唯一的 canvas 桥接入口；它把参数原样转发给
+`woohaa3-cli canvas`，并注入指向本 turn socket / manifest 的环境变量。
+
+## 用法
+
+```sh
+woohaa-canvas <group> <action> [args...]
+```
+
+## `context`
+
+查询当前 run 的冻结上下文（owner / canvas_id / request_id / generation / tool_scope）。
+
+```sh
+woohaa-canvas context show
+woohaa-canvas context check --hash \"$WOOHAA_PREPARED_HASH\"
+```
+
+## `resource`
+
+按授权范围读写资源。
+
+```sh
+woohaa-canvas resource read  <ref>
+woohaa-canvas resource write <ref> --file <path>
+woohaa-canvas resource list  <prefix>
+```
+
+## `operation`
+
+执行受控操作。
+
+```sh
+woohaa-canvas operation list
+woohaa-canvas operation call <name> [--arg k=v ...]
+```
+
+## 环境变量
+
+wrapper 会注入以下变量：
+
+| 变量 | 含义 |
+| --- | --- |
+| `WOOHAA_WORKSPACE_ROOT` | canvas 根目录 |
+| `WOOHAA_MANIFEST` | `.woohaa/manifest.json` 路径 |
+| `WOOHAA_TURN_SOCKET` | 本 turn 的 socket（可能为空） |
+| `WOOHAA_OWNER` / `WOOHAA_CANVAS_ID` / `WOOHAA_RUN_KEY` | 冻结身份 |
+| `WOOHAA_REQUEST_ID` / `WOOHAA_GENERATION` / `WOOHAA_PREPARED_HASH` | 请求与 generation |
+| `WOOHAA_TOOL_SCOPE` | 冒号分隔的授权范围 |
+
+> 再次强调：**发现 ≠ 授权。** 命令存在不代表允许调用；请先核对 `tool_scope`。
+"
+    .to_owned()
+}
+
+/// 渲染 `.woohaa/bin/woohaa-canvas`。
+pub fn render_canvas_wrapper(layout: &WorkspaceLayout, manifest: &WorkspaceManifest) -> String {
+    let manifest_path = layout.manifest_path();
+    let scope = manifest.tool_scope.join(":");
+    let turn_socket = manifest.turn_socket.as_deref().unwrap_or("");
+
+    let mut out = String::new();
+    out.push_str("#!/bin/sh\n");
+    out.push_str("# ---------------------------------------------------------------------------\n");
+    out.push_str("# Generated by woohaa-workspace (prepare_run_workspace). Do not edit.\n");
+    out.push_str("# Bridges this canvas turn to `woohaa3-cli canvas`.\n");
+    out.push_str("# ---------------------------------------------------------------------------\n");
+    out.push_str("set -eu\n\n");
+    let _ = writeln!(
+        out,
+        "export WOOHAA_WORKSPACE_ROOT={}",
+        sh_quote(&layout.canvas_root().to_string_lossy())
+    );
+    let _ = writeln!(
+        out,
+        "export WOOHAA_MANIFEST={}",
+        sh_quote(&manifest_path.to_string_lossy())
+    );
+    let _ = writeln!(out, "export WOOHAA_TURN_SOCKET={}", sh_quote(turn_socket));
+    let _ = writeln!(out, "export WOOHAA_OWNER={}", sh_quote(&manifest.owner));
+    let _ = writeln!(
+        out,
+        "export WOOHAA_CANVAS_ID={}",
+        sh_quote(&manifest.canvas_id)
+    );
+    let _ = writeln!(out, "export WOOHAA_RUN_KEY={}", sh_quote(&manifest.run_key));
+    let _ = writeln!(
+        out,
+        "export WOOHAA_REQUEST_ID={}",
+        sh_quote(&manifest.request_id)
+    );
+    let _ = writeln!(
+        out,
+        "export WOOHAA_GENERATION={}",
+        sh_quote(&manifest.generation.to_string())
+    );
+    let _ = writeln!(
+        out,
+        "export WOOHAA_PREPARED_HASH={}",
+        sh_quote(&manifest.prepared_hash)
+    );
+    let _ = writeln!(out, "export WOOHAA_TOOL_SCOPE={}", sh_quote(&scope));
+    out.push('\n');
+    out.push_str("exec woohaa3-cli canvas \"$@\"\n");
+    out
+}
+
+/// POSIX shell 单引号转义。
+pub fn sh_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::MANIFEST_SCHEMA_VERSION;
+
+    fn manifest(role: Option<&str>) -> WorkspaceManifest {
+        WorkspaceManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            owner: "acct_1".into(),
+            canvas_id: "cv_1".into(),
+            request_id: "req_1".into(),
+            run_key: "run_1".into(),
+            prepared_hash: "sha256:deadbeef".into(),
+            tool_scope: vec!["canvas.read".into(), "canvas.write:drafts".into()],
+            generation: 3,
+            role: role.map(str::to_owned),
+            turn_socket: Some("/tmp/turn.sock".into()),
+            created_at_unix_ms: 1,
+            cli_version: "0.1.0".into(),
+        }
+    }
+
+    #[test]
+    fn agents_md_states_discovery_is_not_authorization() {
+        let text = render_agents_md(&manifest(Some("worker")), None);
+        assert!(text.contains("发现 ≠ 授权"));
+        assert!(text.contains("Discovery is not authorization"));
+        assert!(text.contains("tool_scope"));
+        assert!(text.contains("sha256:deadbeef"));
+        assert!(text.contains("canvas.read"));
+        assert!(text.contains("runs/<run_key>/drafts/"));
+    }
+
+    #[test]
+    fn agents_md_uses_role_template_and_override() {
+        let planner = render_agents_md(&manifest(Some("planner")), None);
+        assert!(planner.contains("角色：planner"));
+        assert!(planner.contains("plan.md"));
+
+        let overridden = render_agents_md(&manifest(Some("worker")), Some("CUSTOM BODY"));
+        assert!(overridden.contains("CUSTOM BODY"));
+
+        let unknown = render_agents_md(&manifest(Some("mystery")), None);
+        assert!(unknown.contains("角色：mystery"));
+    }
+
+    #[test]
+    fn canvas_md_documents_groups() {
+        let text = render_canvas_md();
+        for needle in [
+            "context",
+            "resource",
+            "operation",
+            "tool_scope",
+            "发现 ≠ 授权",
+        ] {
+            assert!(text.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn wrapper_exports_env_and_execs_cli() {
+        let layout = WorkspaceLayout::for_canvas("/ws", "acct_1", "cv_1").unwrap();
+        let text = render_canvas_wrapper(&layout, &manifest(Some("worker")));
+        assert!(text.starts_with("#!/bin/sh\n"));
+        assert!(text.contains("exec woohaa3-cli canvas \"$@\""));
+        assert!(text.contains("WOOHAA_MANIFEST='/ws/acct_1/cv_1/.woohaa/manifest.json'"));
+        assert!(text.contains("WOOHAA_TURN_SOCKET='/tmp/turn.sock'"));
+        assert!(text.contains("WOOHAA_TOOL_SCOPE='canvas.read:canvas.write:drafts'"));
+    }
+
+    #[test]
+    fn sh_quote_escapes_embedded_single_quotes() {
+        assert_eq!(sh_quote("a'b"), "'a'\\''b'");
+        assert_eq!(sh_quote("plain"), "'plain'");
+    }
+}

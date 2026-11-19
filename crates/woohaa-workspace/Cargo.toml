@@ -6,3 +6,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+# 测试辅助（tempfile 仅测试使用）。其余四项按任务约定同时登记在
+# `[dev-dependencies]`，对库本身没有副作用（Cargo 会把同名依赖合并）。
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+tempfile.workspace = true
