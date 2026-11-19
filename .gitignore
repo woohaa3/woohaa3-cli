@@ -3,3 +3,4 @@
 *.pdb
 .local/
 .DS_Store
+/vendor/herdr-core

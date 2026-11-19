@@ -18,6 +18,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+# --- 内部 crate（本地 path 依赖，禁止改动其形状）---
 woohaa-protocol = { path = "crates/woohaa-protocol" }
 woohaa-kernel = { path = "crates/woohaa-kernel" }
 woohaa-herdr = { path = "crates/woohaa-herdr" }
@@ -25,3 +26,22 @@ woohaa-pkg = { path = "crates/woohaa-pkg" }
 woohaa-workspace = { path = "crates/woohaa-workspace" }
 woohaa-provider-host = { path = "crates/woohaa-provider-host" }
 woohaa-proc = { path = "crates/woohaa-proc" }
+herdr-core = { path = "vendor/herdr-core/crates/herdr-core" }
+
+# --- 共享第三方依赖（统一版本与 feature，各 crate 用 `x.workspace = true` 继承）---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+libc = "0.2"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+base64 = "0.22"
+flate2 = "1"
+tar = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
