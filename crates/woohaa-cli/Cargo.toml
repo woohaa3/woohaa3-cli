@@ -1,0 +1,19 @@
+[package]
+name = "woohaa-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "woohaa3-cli"
+path = "src/main.rs"
+
+[dependencies]
+woohaa-protocol.workspace = true
+woohaa-kernel.workspace = true
+woohaa-herdr.workspace = true
+woohaa-pkg.workspace = true
+woohaa-workspace.workspace = true
+woohaa-provider-host.workspace = true
+woohaa-proc.workspace = true

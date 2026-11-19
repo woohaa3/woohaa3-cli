@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/woohaa-cli",
+    "crates/woohaa-protocol",
+    "crates/woohaa-kernel",
+    "crates/woohaa-herdr",
+    "crates/woohaa-pkg",
+    "crates/woohaa-workspace",
+    "crates/woohaa-provider-host",
+    "crates/woohaa-proc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+woohaa-protocol = { path = "crates/woohaa-protocol" }
+woohaa-kernel = { path = "crates/woohaa-kernel" }
+woohaa-herdr = { path = "crates/woohaa-herdr" }
+woohaa-pkg = { path = "crates/woohaa-pkg" }
+woohaa-workspace = { path = "crates/woohaa-workspace" }
+woohaa-provider-host = { path = "crates/woohaa-provider-host" }
+woohaa-proc = { path = "crates/woohaa-proc" }

@@ -1,0 +1,9 @@
+[package]
+name = "woohaa-provider-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+woohaa-proc.workspace = true
