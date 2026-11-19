@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // @ts-check
 /**
- * Mock provider plugin for the `woohaa-provider-v1` protocol.
+ * Mock provider plugin for the `woohaa3-provider-v1` protocol.
  *
  * Transport: newline-delimited JSON-RPC 2.0 over stdio.
  *   - stdin  : one JSON-RPC request object per line.
@@ -23,7 +23,7 @@
  *
  * NOTE ON WIRE DIVERGENCE
  * -----------------------
- * `ProviderManifest.models` in `crates/woohaa-protocol/src/provider.rs` is a
+ * `ProviderManifest.models` in `crates/woohaa3-protocol/src/provider.rs` is a
  * `Vec<ProviderModelDesc>`, while the example spec asks the manifest to carry a
  * plain string list. This plugin therefore emits `models: ["mock-image-v1",
  * "mock-video-v1"]` (string ids) **and** `modelDescriptors` (full descriptors)
@@ -36,7 +36,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, writeFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 
-const PROTOCOL = 'woohaa-provider-v1';
+const PROTOCOL = 'woohaa3-provider-v1';
 const PROVIDER_ID = 'mock-provider';
 const PROVIDER_VERSION = '0.1.0';
 
@@ -166,7 +166,7 @@ function manifest(params) {
     name: PROVIDER_ID,
     id: PROVIDER_ID,
     version: PROVIDER_VERSION,
-    description: 'Zero-dependency Node mock provider (woohaa-provider-v1 reference plugin).',
+    description: 'Zero-dependency Node mock provider (woohaa3-provider-v1 reference plugin).',
     // String id list as requested by the example spec.
     models: [IMAGE_MODEL, VIDEO_MODEL],
     // Full ProviderModelDesc entries for hosts that decode that shape.

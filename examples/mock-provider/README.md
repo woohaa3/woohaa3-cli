@@ -1,7 +1,7 @@
 # mock-provider
 
 Zero-dependency Node ESM reference **provider plugin** for the
-`woohaa-provider-v1` protocol. It is a standalone child process that speaks
+`woohaa3-provider-v1` protocol. It is a standalone child process that speaks
 newline-delimited JSON-RPC 2.0 over stdio:
 
 | stream | contents |
@@ -13,7 +13,7 @@ newline-delimited JSON-RPC 2.0 over stdio:
 ## Files
 
 - `extension.json` — extension manifest (`schemaVersion: 1`, `providerPlugin`
-  descriptor: protocol `woohaa-provider-v1`, runtime `node`,
+  descriptor: protocol `woohaa3-provider-v1`, runtime `node`,
   entry `./provider-plugin.mjs`, configPrefix `providers.mock`).
 - `provider-plugin.mjs` — the plugin (`chmod +x`, `#!/usr/bin/env node`).
 - `smoke-test.mjs` — spawns the plugin and tests all five methods end-to-end.
@@ -52,7 +52,7 @@ a structurally valid `ftyp`+`mdat` MP4 container. `size` comes from `stat(2)` an
 `checksum` is the real SHA-256 digest of the bytes on disk.
 
 `checksum` is emitted as **bare lowercase hex** (per the example spec). Because
-`crates/woohaa-protocol/src/provider.rs` *suggests* a `sha256:<hex>` spelling,
+`crates/woohaa3-protocol/src/provider.rs` *suggests* a `sha256:<hex>` spelling,
 the artifact also carries `checksum_hex`, `checksum_algorithm`, and
 `checksum_prefixed` for consumers of either convention.
 

@@ -1,0 +1,30 @@
+[package]
+name = "woohaa3-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "woohaa3-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+woohaa3-protocol.workspace = true
+woohaa3-kernel.workspace = true
+woohaa3-herdr.workspace = true
+woohaa3-pkg.workspace = true
+woohaa3-workspace.workspace = true
+woohaa3-provider-host.workspace = true
+woohaa3-proc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

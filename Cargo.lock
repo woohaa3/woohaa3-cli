@@ -1932,7 +1932,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
-name = "woohaa-cli"
+name = "woohaa3-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
@@ -1944,17 +1944,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "woohaa-herdr",
- "woohaa-kernel",
- "woohaa-pkg",
- "woohaa-proc",
- "woohaa-protocol",
- "woohaa-provider-host",
- "woohaa-workspace",
+ "woohaa3-herdr",
+ "woohaa3-kernel",
+ "woohaa3-pkg",
+ "woohaa3-proc",
+ "woohaa3-protocol",
+ "woohaa3-provider-host",
+ "woohaa3-workspace",
 ]
 
 [[package]]
-name = "woohaa-herdr"
+name = "woohaa3-herdr"
 version = "0.1.0"
 dependencies = [
  "herdr-core",
@@ -1963,12 +1963,12 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "woohaa-proc",
- "woohaa-protocol",
+ "woohaa3-proc",
+ "woohaa3-protocol",
 ]
 
 [[package]]
-name = "woohaa-kernel"
+name = "woohaa3-kernel"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -1978,12 +1978,12 @@ dependencies = [
  "tempfile",
  "thiserror",
  "uuid",
- "woohaa-proc",
- "woohaa-protocol",
+ "woohaa3-proc",
+ "woohaa3-protocol",
 ]
 
 [[package]]
-name = "woohaa-pkg"
+name = "woohaa3-pkg"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
@@ -2001,7 +2001,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "woohaa-proc"
+name = "woohaa3-proc"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -2010,7 +2010,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "woohaa-protocol"
+name = "woohaa3-protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -2019,7 +2019,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "woohaa-provider-host"
+name = "woohaa3-provider-host"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -2029,12 +2029,12 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
- "woohaa-proc",
- "woohaa-protocol",
+ "woohaa3-proc",
+ "woohaa3-protocol",
 ]
 
 [[package]]
-name = "woohaa-workspace"
+name = "woohaa3-workspace"
 version = "0.1.0"
 dependencies = [
  "serde",

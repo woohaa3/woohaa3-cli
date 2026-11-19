@@ -2,14 +2,14 @@
 resolver = "3"
 exclude = ["vendor/herdr-core"]
 members = [
-    "crates/woohaa-cli",
-    "crates/woohaa-protocol",
-    "crates/woohaa-kernel",
-    "crates/woohaa-herdr",
-    "crates/woohaa-pkg",
-    "crates/woohaa-workspace",
-    "crates/woohaa-provider-host",
-    "crates/woohaa-proc",
+    "crates/woohaa3-cli",
+    "crates/woohaa3-protocol",
+    "crates/woohaa3-kernel",
+    "crates/woohaa3-herdr",
+    "crates/woohaa3-pkg",
+    "crates/woohaa3-workspace",
+    "crates/woohaa3-provider-host",
+    "crates/woohaa3-proc",
 ]
 
 [workspace.package]
@@ -20,13 +20,13 @@ publish = false
 
 [workspace.dependencies]
 # --- 内部 crate（本地 path 依赖，禁止改动其形状）---
-woohaa-protocol = { path = "crates/woohaa-protocol" }
-woohaa-kernel = { path = "crates/woohaa-kernel" }
-woohaa-herdr = { path = "crates/woohaa-herdr" }
-woohaa-pkg = { path = "crates/woohaa-pkg" }
-woohaa-workspace = { path = "crates/woohaa-workspace" }
-woohaa-provider-host = { path = "crates/woohaa-provider-host" }
-woohaa-proc = { path = "crates/woohaa-proc" }
+woohaa3-protocol = { path = "crates/woohaa3-protocol" }
+woohaa3-kernel = { path = "crates/woohaa3-kernel" }
+woohaa3-herdr = { path = "crates/woohaa3-herdr" }
+woohaa3-pkg = { path = "crates/woohaa3-pkg" }
+woohaa3-workspace = { path = "crates/woohaa3-workspace" }
+woohaa3-provider-host = { path = "crates/woohaa3-provider-host" }
+woohaa3-proc = { path = "crates/woohaa3-proc" }
 herdr-core = { path = "vendor/herdr-core/crates/herdr-core" }
 
 # --- 共享第三方依赖（统一版本与 feature，各 crate 用 `x.workspace = true` 继承）---

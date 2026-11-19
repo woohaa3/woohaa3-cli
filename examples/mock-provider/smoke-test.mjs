@@ -4,7 +4,7 @@
  * End-to-end smoke test for `provider-plugin.mjs`.
  *
  * Spawns the plugin as a child process and speaks the real
- * `woohaa-provider-v1` JSON-RPC-over-stdio wire protocol to it, exercising all
+ * `woohaa3-provider-v1` JSON-RPC-over-stdio wire protocol to it, exercising all
  * five methods and verifying that the artifact materialized on disk really
  * matches the returned size + SHA-256 checksum.
  *
@@ -140,7 +140,7 @@ async function main() {
 
     await test('provider.manifest handshake', async () => {
       const manifest = await client.call('provider.manifest');
-      assert.equal(manifest.protocol, 'woohaa-provider-v1');
+      assert.equal(manifest.protocol, 'woohaa3-provider-v1');
       assert.equal(manifest.id, 'mock-provider');
       assert.equal(manifest.name, 'mock-provider');
       assert.equal(manifest.version, '0.1.0');
