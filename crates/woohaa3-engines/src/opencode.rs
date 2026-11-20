@@ -60,6 +60,8 @@ pub async fn run(
     woohaa3_proc::configure_isolated_group(&mut std_cmd);
     std_cmd
         .arg("run")
+        .arg("--standalone")
+        .arg("--auto")
         .arg("--format")
         .arg("json")
         .arg("-m")
@@ -76,6 +78,8 @@ pub async fn run(
     std_cmd.env("HOME", home_path);
     std_cmd.env("XDG_CONFIG_HOME", home_path);
     std_cmd.env("XDG_DATA_HOME", home_path);
+    std_cmd.env("XDG_STATE_HOME", home_path);
+    std_cmd.env("XDG_CACHE_HOME", home_path);
     std_cmd.env("OPENCODE_CONFIG", &config_path);
     std_cmd.env(API_KEY_ENV, req.api_key.expose());
     if let Some(token) = req.mcp.as_ref().and_then(|mcp| mcp.bearer_token.as_ref()) {
@@ -827,7 +831,7 @@ exit 0
             "{recorded}"
         );
         assert!(
-            recorded.contains("args=run --format json -m woohaa3/gpt-test hello there"),
+            recorded.contains("args=run --standalone --auto --format json -m woohaa3/gpt-test hello there"),
             "{recorded}"
         );
         assert!(

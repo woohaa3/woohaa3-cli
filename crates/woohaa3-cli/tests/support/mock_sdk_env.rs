@@ -970,18 +970,29 @@ async function runTurn(id, sessionId, baseUrl) {
   mkdirSync(`runs/${runKey}/drafts`, { recursive: true });
   writeFileSync(`runs/${runKey}/drafts/dsh-out.txt`, "mock dsh draft\n");
 
+  // 引擎只把 `session.event` 投影成回合事件，并要求 `turn/end` 放在
+  // `event.data.reason` 里才会结束 `drive_until_end`。顶层 `turn/end` 通知会被忽略，
+  // 适配层会一直读到 stdin EOF。
   notify("session.event", {
     sessionId,
     event: {
       type: "assistant/message",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "mock dsh reply api_key=" + API_KEY }],
+      data: {
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "mock dsh reply api_key=" + API_KEY }],
+        },
       },
     },
   });
   reply(id, { turnId: TURN_ID, status: "completed" });
-  notify("turn/end", { sessionId, turnId: TURN_ID, reason: "completed" });
+  notify("session.event", {
+    sessionId,
+    event: {
+      type: "turn/end",
+      data: { reason: { kind: "completed" } },
+    },
+  });
 }
 
 export async function runCli() {
