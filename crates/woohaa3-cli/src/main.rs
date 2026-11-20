@@ -1,5 +1,9 @@
+mod canvas_cmd;
 mod engine_turn;
+mod host_bridge;
 mod ipc;
+mod proc_rpc;
+mod workspace_rpc;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
@@ -59,6 +63,14 @@ struct RuntimeArgs {
     workspace_key: String,
     #[arg(long = "ext-dir", global = true)]
     ext_dir: Vec<PathBuf>,
+    #[arg(long = "canvas-workspace-root", global = true)]
+    canvas_workspace_root: Option<PathBuf>,
+    #[arg(long = "profile-key", global = true)]
+    profile_key: Option<String>,
+    #[arg(long = "protected-path", global = true)]
+    protected_path: Vec<PathBuf>,
+    #[arg(long = "host-bridge-identity", global = true)]
+    host_bridge_identity: Option<PathBuf>,
 }
 #[derive(Args)]
 struct ServeArgs {
@@ -253,6 +265,9 @@ struct AppState {
     roots: Vec<PathBuf>,
     herdr: Arc<Mutex<Option<woohaa3_herdr::EmbeddedHerdrDriver>>>,
     active: Arc<engine_turn::ActiveMap>,
+    workspaces: Option<Arc<woohaa3_workspace::service::CanvasWorkspacesService>>,
+    procs: Arc<proc_rpc::ProcSupervisor>,
+    host_bridge: Option<Arc<host_bridge::HostBridgeClient>>,
     workspace_key: String,
     auth_token: String,
     started_at: u64,
@@ -356,12 +371,68 @@ impl AppState {
             .ok()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(generate_auth_token);
+        let canvas_workspace_root = a.canvas_workspace_root.clone().or_else(|| {
+            std::env::var_os("WOOHAA3_CANVAS_WORKSPACE_ROOT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let workspaces = match canvas_workspace_root {
+            Some(default_root) => {
+                let profile_key = a
+                    .profile_key
+                    .clone()
+                    .or_else(|| std::env::var("WOOHAA3_PROFILE_KEY").ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| a.workspace_key.clone());
+                let svc = woohaa3_workspace::service::CanvasWorkspacesService::open(
+                    woohaa3_workspace::service::CanvasWorkspacesOptions {
+                        state_dir: a.state.clone(),
+                        default_root,
+                        profile_key,
+                        protected_paths: a.protected_path.clone(),
+                    },
+                )
+                .map_err(|e| e.message)?;
+                Some(Arc::new(svc))
+            }
+            None => None,
+        };
+        let state_store = kernel
+            .state_store()
+            .ok_or_else(|| "kernel state store unavailable".to_owned())?
+            .clone();
+        let procs = Arc::new(proc_rpc::ProcSupervisor::new(
+            state_store,
+            kernel.boot_id.clone(),
+        ));
+        let host_bridge_identity = a.host_bridge_identity.clone().or_else(|| {
+            std::env::var_os("WOOHAA3_HOST_BRIDGE_IDENTITY")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let host_bridge = host_bridge_identity
+            .as_deref()
+            .and_then(|p| {
+                host_bridge::HostBridgeConfig::from_identity_file(p, &a.workspace_key, None).ok()
+            })
+            .or_else(host_bridge::HostBridgeConfig::from_env)
+            .or_else(|| {
+                let fallback = a.state.join("runtime/host-bridge.json");
+                fallback.is_file().then_some(fallback).and_then(|p| {
+                    host_bridge::HostBridgeConfig::from_identity_file(&p, &a.workspace_key, None)
+                        .ok()
+                })
+            })
+            .map(|cfg| Arc::new(host_bridge::HostBridgeClient::new(cfg)));
         Ok(Arc::new(Self {
             kernel: Arc::new(kernel),
             providers: Arc::new(ProviderHost::new(ds)),
             roots,
             herdr: Arc::new(Mutex::new(None)),
             active: Arc::new(Mutex::new(HashMap::new())),
+            workspaces,
+            procs,
+            host_bridge,
             workspace_key: a.workspace_key.clone(),
             auth_token,
             started_at: woohaa3_kernel::now_ms(),
@@ -378,6 +449,13 @@ impl AppState {
         for (_, turn) in self.active.lock().await.drain() {
             turn.cancel.cancel();
             turn.handle.abort();
+        }
+        self.procs.shutdown_all().await;
+        if let Some(ws) = self.workspaces.as_ref() {
+            ws.close().await;
+        }
+        if let Some(herdr) = self.herdr.lock().await.take() {
+            let _ = herdr.shutdown().await;
         }
         self.providers.shutdown_all().await;
         self.shutdown.notify_waiters();
@@ -488,6 +566,33 @@ async fn route(s: Arc<AppState>, req: JsonRpcRequest, require_auth: bool) -> Jso
         "turn.list" => turn_list(&s, &q),
         "pkg.ensure" => engine_turn::pkg_ensure(&s.kernel, &q).await,
         "workspace.prepare" => workspace(&s, &q),
+        m if workspace_rpc::is_workspace_rpc_method(m) => {
+            return match workspace_rpc::dispatch_workspace_rpc(s.workspaces.as_ref(), m, &q).await
+            {
+                Ok(v) => good(id, v),
+                Err((c, msg, data)) => {
+                    let mut rpc_err = JsonRpcError::new(RpcErrorCode(c), msg);
+                    if let Some(d) = data {
+                        rpc_err = rpc_err.with_data(d);
+                    }
+                    JsonRpcResponse::failure(id, rpc_err)
+                }
+            };
+        }
+        m if m.starts_with("proc.") => proc_rpc::dispatch_proc_rpc(&s.procs, m, &q).await,
+        "canvas.context" | "canvas.resource" | "canvas.operation" => {
+            let lease_id = q
+                .get("leaseId")
+                .or_else(|| q.get("lease_id"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    s.host_bridge
+                        .as_deref()
+                        .and_then(|b| b.config().lease_id.as_deref())
+                });
+            canvas_cmd::handle_turn_canvas_rpc(s.host_bridge.as_deref(), lease_id, &req.method, &q)
+                .await
+        }
         "pkg.status" => pkg_status(&s, &q),
         "provider.list" => provider_list(&s).await,
         "provider.reload" => provider_reload(&s).await,
@@ -1223,45 +1328,14 @@ async fn direct_media(a: MediaCommand) -> Result<(), String> {
     Ok(())
 }
 async fn direct_canvas(a: CanvasCommand) -> Result<(), String> {
-    let manifest_path = std::env::var_os("WOOHAA3_MANIFEST")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("WOOHAA3_CANVAS_MANIFEST"))
-        .map(PathBuf::from);
-    let manifest = manifest_path.as_ref().map(|path| {
-        std::fs::read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string()))
-    });
-    let offline = || {
-        json!({
-            "ok": false,
-            "error": {"code": "canvas_offline", "message": "canvas host manifest is unavailable"}
-        })
-    };
     let v = match a.action {
-        CanvasAction::Context => match manifest {
-            Some(Ok(value)) => json!({"ok": true, "manifest": value}),
-            Some(Err(error)) => {
-                json!({"ok": false, "error": {"code": "invalid_manifest", "message": error}})
-            }
-            None => offline(),
-        },
-        CanvasAction::Resource { path } => match manifest {
-            Some(Ok(value)) => json!({"ok": true, "path": path, "manifest": value}),
-            Some(Err(error)) => {
-                json!({"ok": false, "error": {"code": "invalid_manifest", "message": error}})
-            }
-            None => offline(),
-        },
-        CanvasAction::Operation { name, params } => match manifest {
-            Some(Ok(value)) => {
-                json!({"ok": true, "operation": name, "params": serde_json::from_str::<Value>(&params).unwrap_or(json!({})), "manifest": value})
-            }
-            Some(Err(error)) => {
-                json!({"ok": false, "error": {"code": "invalid_manifest", "message": error}})
-            }
-            None => offline(),
-        },
+        CanvasAction::Context => canvas_cmd::execute_canvas_command("context", None, None).await,
+        CanvasAction::Resource { path } => {
+            canvas_cmd::execute_canvas_command("resource", path.as_deref(), None).await
+        }
+        CanvasAction::Operation { name, params } => {
+            canvas_cmd::execute_canvas_command("operation", Some(&name), Some(&params)).await
+        }
     };
     out(v)
 }

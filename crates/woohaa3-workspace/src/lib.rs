@@ -23,6 +23,7 @@ pub mod lock;
 pub mod manager;
 pub mod manifest;
 pub mod path;
+pub mod service;
 pub mod templates;
 
 pub use error::{WorkspaceError, WorkspaceResult};
@@ -32,6 +33,16 @@ pub use lock::FileLock;
 pub use manager::{CanvasWorkspaceManager, PrepareWorkspaceSpec, PreparedWorkspace};
 pub use manifest::{MANIFEST_SCHEMA_VERSION, WorkspaceManifest};
 pub use path::{path_within, safe_resolve_inside};
+pub use service::{
+    CanvasIdentity, CanvasWorkspaceHandle, CanvasWorkspaceSettings, CanvasWorkspacesOptions,
+    CanvasWorkspacesService, ExecutionStatus, ExpectedHash, HarnessGuard, LeaseIdentity,
+    LeaseStatus, LeaseSummary, MigrationPhase, OutputStream, ReleaseOutcome, SettleInput,
+    WorkspaceAssetBytesResult, WorkspaceCleanResult, WorkspaceExecuteInput, WorkspaceExecution,
+    WorkspaceFile, WorkspaceFileKind, WorkspaceMigrateInput, WorkspaceMigration, WorkspaceOutput,
+    WorkspaceQueryInput, WorkspaceQueryResult, WorkspaceReadResult, WorkspaceServiceError,
+    WorkspaceServiceErrorCode, WorkspaceWriteInput, WorkspaceWriteResult,
+    decode_canvas_workspace_handle,
+};
 pub use templates::{
     GENERIC_ROLE_GUIDANCE, RoleGuidance, render_agents_md, render_canvas_md, render_canvas_wrapper,
     render_canvas_wrapper_with_bin, role_guidance,

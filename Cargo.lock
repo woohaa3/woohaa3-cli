@@ -2058,11 +2058,16 @@ dependencies = [
 name = "woohaa3-workspace"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
  "uuid",
+ "woohaa3-proc",
 ]
 
 [[package]]
