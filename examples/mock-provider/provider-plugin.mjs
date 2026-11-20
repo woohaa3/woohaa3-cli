@@ -13,22 +13,14 @@
  *
  * Implemented methods
  * -------------------
- *   1. provider.manifest  -> protocol/id/name/version/models + configSchema
+ *   1. provider.manifest  -> ProviderManifest
  *   2. provider.catalog   -> ProviderModelDesc[] with per-model availability
- *   3. provider.submit    -> ProviderSubmitResult + deterministic operation id
+ *   3. provider.submit    -> ProviderSubmitResult
  *   4. provider.status    -> running(50%) first poll, then succeeded with a real
  *                            artifact written to disk (path/size/checksum only,
  *                            never raw bytes on the wire)
  *   5. provider.cancel    -> { cancelled: true }
  *
- * NOTE ON WIRE DIVERGENCE
- * -----------------------
- * `ProviderManifest.models` in `crates/woohaa3-protocol/src/provider.rs` is a
- * `Vec<ProviderModelDesc>`, while the example spec asks the manifest to carry a
- * plain string list. This plugin therefore emits `models: ["mock-image-v1",
- * "mock-video-v1"]` (string ids) **and** `modelDescriptors` (full descriptors)
- * so both shapes are available. Responses tolerate/ignore unknown fields per
- * the protocol's forward-compatibility rule.
  */
 
 import readline from 'node:readline';
@@ -162,17 +154,12 @@ function modelDescriptors(params) {
 function manifest(params) {
   return {
     protocol: PROTOCOL,
-    // `name` matches ProviderManifest in provider.rs; `id` mirrors extensionId.
     name: PROVIDER_ID,
-    id: PROVIDER_ID,
     version: PROVIDER_VERSION,
     description: 'Zero-dependency Node mock provider (woohaa3-provider-v1 reference plugin).',
-    // String id list as requested by the example spec.
-    models: [IMAGE_MODEL, VIDEO_MODEL],
-    // Full ProviderModelDesc entries for hosts that decode that shape.
-    modelDescriptors: modelDescriptors(params),
+    models: modelDescriptors(params).map(({ available, ...model }) => model),
     capabilities: ['image-generation', 'video-generation', 'checksum', 'polling', 'cancel'],
-    configSchema: configSchema(),
+    config_schema: configSchema(),
   };
 }
 
@@ -187,7 +174,11 @@ function catalog(params) {
 }
 
 function submit(params) {
-  const model = params?.model;
+  const request = params?.request;
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    throw rpcError(ERR_INVALID_PARAMS, 'provider.submit requires a `request` object');
+  }
+  const model = request.model;
   if (typeof model !== 'string' || model.trim() === '') {
     throw rpcError(ERR_INVALID_PARAMS, 'provider.submit requires a non-empty `model` string');
   }
@@ -198,22 +189,22 @@ function submit(params) {
     );
   }
 
-  const idempotencyKey = typeof params?.idempotency_key === 'string' ? params.idempotency_key : undefined;
+  const idempotencyKey = typeof request.idempotency_key === 'string' ? request.idempotency_key : undefined;
   const operationId = deriveOperationId({
     model,
-    kind: params?.kind ?? null,
-    input: params?.input ?? null,
+    kind: request.kind ?? null,
+    input: request.input ?? null,
     idempotencyKey: idempotencyKey ?? null,
   });
   const turnId =
-    (typeof params?.turn_id === 'string' && params.turn_id) || idempotencyKey || `turn-${operationId}`;
+    (typeof request.turn_id === 'string' && request.turn_id) || idempotencyKey || `turn-${operationId}`;
 
   const existing = operations.get(operationId);
   if (existing) {
     // Idempotent re-submit: reuse the accepted operation as-is.
     existing.turnId = turnId;
     turnIndex.set(turnId, operationId);
-    return { turn_id: turnId, status: 'queued', operation_id: operationId, model: model, idempotent_replay: true };
+    return { turn_id: turnId, status: 'queued' };
   }
 
   /** @type {Operation} */
@@ -221,8 +212,8 @@ function submit(params) {
     operationId,
     modelId: model,
     turnId,
-    kind: params?.kind ?? null,
-    input: params?.input ?? null,
+    kind: request.kind ?? null,
+    input: request.input ?? null,
     polls: 0,
     cancelled: false,
     materialized: false,
@@ -232,18 +223,13 @@ function submit(params) {
   log(`submitted ${operationId} (model=${model}, turn=${turnId})`);
 
   // ProviderSubmitResult wire shape: { turn_id, status }.
-  return { turn_id: turnId, status: 'queued', operation_id: operationId, model: model };
+  return { turn_id: turnId, status: 'queued' };
 }
 
 function lookupOperation(params) {
-  const explicitId =
-    (typeof params?.operation_id === 'string' && params.operation_id) ||
-    (typeof params?.operationId === 'string' && params.operationId) ||
-    undefined;
-  if (explicitId && operations.has(explicitId)) return operations.get(explicitId);
-
-  const turnId = typeof params?.turn_id === 'string' ? params.turn_id : undefined;
-  if (turnId && turnIndex.has(turnId)) return operations.get(turnIndex.get(turnId));
+  const operation = typeof params?.operation === 'string' ? params.operation : undefined;
+  if (operation && operations.has(operation)) return operations.get(operation);
+  if (operation && turnIndex.has(operation)) return operations.get(turnIndex.get(operation));
   return undefined;
 }
 
@@ -298,12 +284,7 @@ async function materialize(operation, params) {
     path: filePath,
     media_type: mediaType,
     size: info.size,
-    // Bare lowercase hex digest. The protocol doc *suggests* `sha256:<hex>`;
-    // both spellings are exposed so either convention can be consumed.
     checksum: checksumHex,
-    checksum_hex: checksumHex,
-    checksum_algorithm: 'sha256',
-    checksum_prefixed: `sha256:${checksumHex}`,
   };
 }
 
@@ -312,14 +293,13 @@ async function status(params) {
   if (!operation) {
     throw rpcError(
       ERR_INVALID_PARAMS,
-      'provider.status requires a known `operation_id` / `operationId` or `turn_id`',
+      'provider.status requires a known `operation`',
     );
   }
 
   if (operation.cancelled) {
     return {
       turn_id: operation.turnId,
-      operation_id: operation.operationId,
       status: 'cancelled',
       artifacts: [],
       message: 'operation cancelled',
@@ -331,7 +311,6 @@ async function status(params) {
     const artifact = await materialize(operation, params);
     return {
       turn_id: operation.turnId,
-      operation_id: operation.operationId,
       status: 'succeeded',
       progress: 100,
       artifacts: [artifact],
@@ -344,7 +323,6 @@ async function status(params) {
     // First poll: still running.
     return {
       turn_id: operation.turnId,
-      operation_id: operation.operationId,
       status: 'running',
       progress: 50,
       message: 'mock generation in progress',
@@ -355,7 +333,6 @@ async function status(params) {
   const artifact = await materialize(operation, params);
   return {
     turn_id: operation.turnId,
-    operation_id: operation.operationId,
     status: 'succeeded',
     progress: 100,
     artifacts: [artifact],
@@ -366,10 +343,7 @@ async function status(params) {
 function cancel(params) {
   const operation = lookupOperation(params);
   if (!operation) {
-    throw rpcError(
-      ERR_INVALID_PARAMS,
-      'provider.cancel requires a known `operation_id` / `operationId` or `turn_id`',
-    );
+    return { cancelled: true };
   }
   operation.cancelled = true;
   log(`cancelled ${operation.operationId}`);

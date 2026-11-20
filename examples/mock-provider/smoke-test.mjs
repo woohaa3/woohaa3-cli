@@ -141,16 +141,13 @@ async function main() {
     await test('provider.manifest handshake', async () => {
       const manifest = await client.call('provider.manifest');
       assert.equal(manifest.protocol, 'woohaa3-provider-v1');
-      assert.equal(manifest.id, 'mock-provider');
       assert.equal(manifest.name, 'mock-provider');
       assert.equal(manifest.version, '0.1.0');
-      assert.deepEqual(manifest.models, ['mock-image-v1', 'mock-video-v1']);
-      assert.ok(Array.isArray(manifest.modelDescriptors));
-      assert.equal(manifest.modelDescriptors.length, 2);
-      assert.equal(manifest.configSchema.type, 'object');
-      assert.ok(manifest.configSchema.properties.apiKey);
-      assert.equal(manifest.configSchema.properties.apiKey.type, 'string');
-      assert.ok(!manifest.configSchema.required.includes('apiKey'), 'apiKey must be optional');
+      assert.deepEqual(manifest.models.map((model) => model.id), ['mock-image-v1', 'mock-video-v1']);
+      assert.equal(manifest.config_schema.type, 'object');
+      assert.ok(manifest.config_schema.properties.apiKey);
+      assert.equal(manifest.config_schema.properties.apiKey.type, 'string');
+      assert.ok(!manifest.config_schema.required.includes('apiKey'), 'apiKey must be optional');
     });
 
     await test('provider.catalog availability follows config', async () => {
@@ -171,7 +168,7 @@ async function main() {
 
     await test('provider.submit rejects unknown model', async () => {
       await assert.rejects(
-        () => client.call('provider.submit', { model: 'nope', kind: 'generation', input: {} }),
+        () => client.call('provider.submit', { config: {}, request: { model: 'nope', kind: 'generation', input: {} } }),
         (/** @type {any} */ error) => {
           assert.equal(error.rpc.code, -32602);
           return true;
@@ -179,32 +176,33 @@ async function main() {
       );
     });
 
-    /** @type {{turnId: string, operationId: string}} */
-    const image = { turnId: '', operationId: '' };
+    /** @type {{turnId: string}} */
+    const image = { turnId: '' };
 
     await test('provider.submit accepts image model and is deterministic', async () => {
       const params = {
-        model: 'mock-image-v1',
-        kind: 'generation',
-        input: { prompt: 'a tiny red pixel' },
-        turn_id: 'turn-img-1',
-        idempotency_key: 'idem-img-1',
+        config: {},
+        request: {
+          model: 'mock-image-v1',
+          kind: 'generation',
+          input: { prompt: 'a tiny red pixel' },
+          turn_id: 'turn-img-1',
+          idempotency_key: 'idem-img-1',
+        },
       };
       const first = await client.call('provider.submit', params);
       assert.equal(first.status, 'queued');
       assert.equal(first.turn_id, 'turn-img-1');
-      assert.ok(typeof first.operation_id === 'string' && first.operation_id.length > 0);
 
       const replay = await client.call('provider.submit', params);
-      assert.equal(replay.operation_id, first.operation_id, 'operation id must be deterministic');
+      assert.deepEqual(replay, first, 're-submitting the same payload must be deterministic');
 
       image.turnId = first.turn_id;
-      image.operationId = first.operation_id;
     });
 
     await test('provider.status first poll is running at 50%', async () => {
       const status = await client.call('provider.status', {
-        turn_id: image.turnId,
+        operation: image.turnId,
         staging_dir: staging,
       });
       assert.equal(status.status, 'running');
@@ -214,12 +212,13 @@ async function main() {
 
     await test('provider.status second poll succeeds with a real on-disk PNG', async () => {
       const status = await client.call('provider.status', {
-        operation_id: image.operationId,
+        operation: image.turnId,
         staging_dir: staging,
       });
       assert.equal(status.status, 'succeeded');
       assert.equal(status.artifacts.length, 1);
       const artifact = status.artifacts[0];
+      assert.deepEqual(Object.keys(artifact).sort(), ['checksum', 'media_type', 'path', 'size']);
       assert.equal(artifact.media_type, 'image/png');
       assert.ok(path.isAbsolute(artifact.path), 'artifact path should be usable as-is');
 
@@ -237,20 +236,23 @@ async function main() {
 
     await test('provider.submit + status produce a video artifact', async () => {
       const submitted = await client.call('provider.submit', {
-        model: 'mock-video-v1',
-        kind: 'generation',
-        input: { prompt: 'a one second clip' },
+        config: {},
+        request: {
+          model: 'mock-video-v1',
+          kind: 'generation',
+          input: { prompt: 'a one second clip' },
+        },
       });
       assert.equal(submitted.status, 'queued');
 
       const first = await client.call('provider.status', {
-        operation_id: submitted.operation_id,
+        operation: submitted.turn_id,
         staging_dir: staging,
       });
       assert.equal(first.status, 'running');
 
       const second = await client.call('provider.status', {
-        operation_id: submitted.operation_id,
+        operation: submitted.turn_id,
         staging_dir: staging,
       });
       assert.equal(second.status, 'succeeded');
@@ -265,17 +267,20 @@ async function main() {
 
     await test('provider.cancel marks the operation cancelled', async () => {
       const submitted = await client.call('provider.submit', {
-        model: 'mock-image-v1',
-        kind: 'generation',
-        input: { prompt: 'cancel me' },
+        config: {},
+        request: {
+          model: 'mock-image-v1',
+          kind: 'generation',
+          input: { prompt: 'cancel me' },
+        },
       });
       const cancelled = await client.call('provider.cancel', {
-        operation_id: submitted.operation_id,
+        operation: submitted.turn_id,
       });
       assert.deepEqual(cancelled, { cancelled: true });
 
       const status = await client.call('provider.status', {
-        operation_id: submitted.operation_id,
+        operation: submitted.turn_id,
         staging_dir: staging,
       });
       assert.equal(status.status, 'cancelled');

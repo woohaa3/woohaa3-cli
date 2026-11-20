@@ -351,6 +351,22 @@ impl StateStore {
         ).optional().map_err(Into::into)
     }
 
+    pub fn media_job_by_turn(&self, turn_id: &str) -> Result<Option<MediaJob>> {
+        let conn = self.inner.conn.lock().expect("state store mutex poisoned");
+        conn.query_row(
+            "SELECT job_id,turn_id,provider_id,model_id,status,media_state,upstream_operation_json,
+                    storage_key,artifact_path,checksum,media_type,size_bytes,error_json,updated_at FROM media_jobs WHERE turn_id=?1",
+            params![turn_id],
+            |row| Ok(MediaJob {
+                job_id: row.get(0)?, turn_id: row.get(1)?, provider_id: row.get(2)?, model_id: row.get(3)?,
+                status: row.get(4)?, media_state: row.get(5)?, upstream_operation_json: row.get(6)?,
+                storage_key: row.get(7)?, artifact_path: row.get(8)?, checksum: row.get(9)?, media_type: row.get(10)?,
+                size_bytes: row.get::<_, Option<i64>>(11)?.map(|v| v as u64), error_json: row.get(12)?,
+                updated_at: row.get::<_, i64>(13)? as u64,
+            }),
+        ).optional().map_err(Into::into)
+    }
+
     pub fn upsert_process(&self, process: &ProcessRecord) -> Result<()> {
         let conn = self.inner.conn.lock().expect("state store mutex poisoned");
         conn.execute(

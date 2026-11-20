@@ -1131,34 +1131,6 @@ fn daemon_start_status_rpc_and_stop() {
 // 3. provider discovery + reference provider generation
 // ---------------------------------------------------------------------------
 
-/// Classify a CLI provider RPC response.
-///
-/// `examples/mock-provider` deliberately diverges from `ProviderManifest` /
-/// `ProviderSubmitRequest` on the wire (string model ids, flat submit params,
-/// `operation` alias for status). The CLI currently surfaces that as a
-/// structured JSON-RPC error. Tests accept either a fully working CLI path or a
-/// structured error, but they never accept a panic or a non-JSON line; the
-/// provider protocol itself is asserted strictly against the plugin below.
-enum ProviderRpcOutcome {
-    Ok(Value),
-    StructuredError { code: i64, message: String },
-}
-
-fn classify_provider_rpc(response: &Value) -> ProviderRpcOutcome {
-    if let Some(result) = response.get("result") {
-        ProviderRpcOutcome::Ok(result.clone())
-    } else {
-        let error = error_of(response);
-        let code = error["code"].as_i64().expect("integer error code");
-        let message = error["message"].as_str().expect("error message").to_owned();
-        assert!(
-            message.to_lowercase().contains("provider"),
-            "provider RPC error should describe the provider failure: {message}"
-        );
-        ProviderRpcOutcome::StructuredError { code, message }
-    }
-}
-
 #[test]
 fn provider_scan_and_mock_media_generation() {
     let examples = examples_dir();
@@ -1168,8 +1140,6 @@ fn provider_scan_and_mock_media_generation() {
     let temp = TempDir::new().expect("temp dir");
 
     // --- `provider list` discovers the reference plugin -------------------
-    // NOTE: the flattened `RuntimeArgs` live on the `provider` parent command,
-    // so global flags must precede the action (`provider --ext-dir X list`).
     let list_output = run_cli_in(
         temp.path(),
         &[
@@ -1199,6 +1169,20 @@ fn provider_scan_and_mock_media_generation() {
     assert!(
         revision.chars().all(|c| c.is_ascii_hexdigit()),
         "revision must be hex: {revision}"
+    );
+
+    let list_after_action = run_cli_in(
+        temp.path(),
+        &[
+            "provider".to_owned(),
+            "list".to_owned(),
+            "--ext-dir".to_owned(),
+            examples.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(
+        parse_single_json_stdout(&list_after_action, "provider list after action"),
+        list
     );
     // `revision` is the SHA-256 of the resolved entry file.
     let entry_bytes = fs::read(mock.join("provider-plugin.mjs")).expect("read plugin entry");
@@ -1288,20 +1272,12 @@ fn provider_scan_and_mock_media_generation() {
         "provider.manifest",
         Some(json!({"provider": "mock-provider"})),
     );
-    match classify_provider_rpc(&manifest_response) {
-        ProviderRpcOutcome::Ok(manifest) => {
-            assert_eq!(manifest["protocol"], json!("woohaa3-provider-v1"));
-            assert_eq!(manifest["name"], json!("mock-provider"));
-            assert_eq!(manifest["version"], json!("0.1.0"));
-        }
-        ProviderRpcOutcome::StructuredError { code, message } => {
-            eprintln!(
-                "note: CLI provider.manifest currently returns structured error {code} ({message}); \
-                 the plugin manifest contract is asserted directly below"
-            );
-            assert!(code < 0);
-        }
-    }
+    let manifest = result_of(&manifest_response);
+    assert_eq!(manifest["protocol"], json!("woohaa3-provider-v1"));
+    assert_eq!(manifest["name"], json!("mock-provider"));
+    assert_eq!(manifest["version"], json!("0.1.0"));
+    assert_eq!(manifest["models"].as_array().unwrap().len(), 2);
+    assert!(manifest["config_schema"].is_object());
 
     let submit_response = cli.call(
         "provider.submit",
@@ -1314,36 +1290,22 @@ fn provider_scan_and_mock_media_generation() {
             },
         })),
     );
-    match classify_provider_rpc(&submit_response) {
-        ProviderRpcOutcome::Ok(submitted) => {
-            let turn_id = submitted["turn_id"].as_str().expect("turn_id").to_owned();
-            let status_response = cli.call(
-                "provider.status",
-                Some(json!({"provider": "mock-provider", "operation": turn_id})),
-            );
-            match classify_provider_rpc(&status_response) {
-                ProviderRpcOutcome::Ok(status) => {
-                    // Once the CLI path is fully wired, the artifact must be a real PNG.
-                    let artifacts = status["artifacts"].as_array().cloned().unwrap_or_default();
-                    if let Some(artifact) = artifacts.first() {
-                        verify_png_artifact(artifact, "CLI provider.status");
-                    }
-                }
-                ProviderRpcOutcome::StructuredError { code, message } => {
-                    eprintln!(
-                        "note: CLI provider.status currently returns structured error {code} ({message})"
-                    );
-                }
-            }
-        }
-        ProviderRpcOutcome::StructuredError { code, message } => {
-            eprintln!(
-                "note: CLI provider.submit currently returns structured error {code} ({message}); \
-                 PNG/SHA-256 is asserted directly against the reference plugin"
-            );
-            assert!(code < 0);
-        }
-    }
+    let submitted = result_of(&submit_response);
+    let turn_id = submitted["turn_id"].as_str().expect("turn_id").to_owned();
+    assert_eq!(submitted["status"], json!("queued"));
+    let status_response = cli.call(
+        "provider.status",
+        Some(json!({"provider": "mock-provider", "operation": turn_id})),
+    );
+    let status = result_of(&status_response);
+    assert_eq!(status["status"], json!("running"));
+    let status_response = cli.call(
+        "provider.status",
+        Some(json!({"provider": "mock-provider", "operation": turn_id})),
+    );
+    let status = result_of(&status_response);
+    assert_eq!(status["status"], json!("succeeded"));
+    verify_png_artifact(&status["artifacts"][0], "CLI provider.status");
 
     let (status, raw_lines, stderr) = cli.close_and_wait();
     assert!(status.success(), "serve --stdio must exit 0, got {status}");
@@ -1352,7 +1314,7 @@ fn provider_scan_and_mock_media_generation() {
         validate_jsonrpc_line(line).expect("valid JSON-RPC on provider stdio stdout");
     }
     assert_no_orphans(&state.to_string_lossy());
-    // --- `media generate` (either functional or a clean structured error) --
+    // --- `media generate` and persisted `media status` ---------------------
     let generate_state = temp.path().join("generate-state");
     let generate_output = run_cli(&[
         "media".to_owned(),
@@ -1366,20 +1328,31 @@ fn provider_scan_and_mock_media_generation() {
         r#"{"prompt":"a tiny pixel"}"#.to_owned(),
     ]);
     assert_no_panic(&stderr_text(&generate_output), "media generate");
-    if generate_output.status.success() {
-        let generated = parse_single_json_stdout(&generate_output, "media generate");
-        assert!(
-            generated["job_id"].is_string(),
-            "media generate must persist a job id: {generated}"
-        );
-    } else {
-        // Known wire divergence: the CLI wraps submit params under `request`.
-        let stderr = stderr_text(&generate_output);
-        assert!(
-            stderr.starts_with("woohaa3-cli:"),
-            "media generate must fail with a structured CLI error, got:\n{stderr}"
-        );
-    }
+    assert!(
+        generate_output.status.success(),
+        "media generate failed: {}",
+        stderr_text(&generate_output)
+    );
+    let generated = parse_single_json_stdout(&generate_output, "media generate");
+    let job_id = generated["job_id"].as_str().expect("media job id");
+    let status_output = run_cli(&[
+        "media".to_owned(),
+        "status".to_owned(),
+        job_id.to_owned(),
+        "--ext-dir".to_owned(),
+        examples.to_string_lossy().into_owned(),
+        "--state".to_owned(),
+        generate_state.to_string_lossy().into_owned(),
+    ]);
+    assert!(
+        status_output.status.success(),
+        "media status failed: {}",
+        stderr_text(&status_output)
+    );
+    let persisted = parse_single_json_stdout(&status_output, "media status");
+    assert_eq!(persisted["job_id"], json!(job_id));
+    assert!(persisted["artifact_path"].is_null());
+    assert!(persisted["error_json"].is_null());
     assert_no_orphans(&generate_state.to_string_lossy());
 }
 
@@ -1408,16 +1381,6 @@ fn verify_png_artifact(artifact: &Value, context: &str) {
     );
     let digest = sha256_hex(&bytes);
     assert_eq!(artifact["checksum"], json!(digest), "{context}: checksum");
-    if let Some(hex) = artifact.get("checksum_hex") {
-        assert_eq!(hex, &json!(digest), "{context}: checksum_hex");
-    }
-    if let Some(prefixed) = artifact.get("checksum_prefixed") {
-        assert_eq!(
-            prefixed,
-            &json!(format!("sha256:{digest}")),
-            "{context}: checksum_prefixed"
-        );
-    }
     // Bytes must never travel inline in JSON-RPC.
     assert!(
         artifact.get("bytes").is_none() && artifact.get("data").is_none(),
@@ -1459,14 +1422,18 @@ fn mock_provider_reference_protocol_generates_png_with_matching_checksum() {
     let manifest = result_of(&manifest);
     assert_eq!(manifest["protocol"], json!("woohaa3-provider-v1"));
     assert_eq!(manifest["name"], json!("mock-provider"));
-    assert_eq!(manifest["id"], json!("mock-provider"));
     assert_eq!(manifest["version"], json!("0.1.0"));
     assert_eq!(
-        manifest["models"],
-        json!(["mock-image-v1", "mock-video-v1"])
+        manifest["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("mock-image-v1"), json!("mock-video-v1")]
     );
     assert_eq!(
-        manifest["configSchema"]["properties"]["apiKey"]["type"],
+        manifest["config_schema"]["properties"]["apiKey"]["type"],
         json!("string")
     );
 
@@ -1500,33 +1467,30 @@ fn mock_provider_reference_protocol_generates_png_with_matching_checksum() {
 
     // --- provider.submit is deterministic & idempotent --------------------
     let submit_params = json!({
-        "model": "mock-image-v1",
-        "kind": "generation",
-        "input": {"prompt": "a tiny red pixel"},
-        "turn_id": "e2e-image-turn",
-        "idempotency_key": "e2e-image-idem",
+        "config": {},
+        "request": {
+            "model": "mock-image-v1",
+            "kind": "generation",
+            "input": {"prompt": "a tiny red pixel"},
+            "turn_id": "e2e-image-turn",
+            "idempotency_key": "e2e-image-idem",
+        },
     });
     let submitted = plugin.call("provider.submit", Some(submit_params.clone()));
     let submitted = result_of(&submitted);
     assert_eq!(submitted["turn_id"], json!("e2e-image-turn"));
     assert_eq!(submitted["status"], json!("queued"));
-    let operation_id = submitted["operation_id"]
-        .as_str()
-        .expect("operation_id")
-        .to_owned();
-    assert!(!operation_id.is_empty());
-
     let replay = plugin.call("provider.submit", Some(submit_params));
     assert_eq!(
-        result_of(&replay)["operation_id"],
-        json!(operation_id),
-        "re-submitting the same payload must reuse the deterministic operation id"
+        result_of(&replay),
+        submitted,
+        "re-submitting the same payload must reuse the deterministic operation"
     );
 
     // --- provider.status: poll 1 running, poll 2 succeeded ----------------
     let first = plugin.call(
         "provider.status",
-        Some(json!({"turn_id": "e2e-image-turn", "staging_dir": staging})),
+        Some(json!({"operation": "e2e-image-turn", "staging_dir": staging})),
     );
     let first = result_of(&first);
     assert_eq!(first["status"], json!("running"));
@@ -1534,7 +1498,7 @@ fn mock_provider_reference_protocol_generates_png_with_matching_checksum() {
 
     let second = plugin.call(
         "provider.status",
-        Some(json!({"operation_id": operation_id, "staging_dir": staging})),
+        Some(json!({"operation": "e2e-image-turn", "staging_dir": staging})),
     );
     let second = result_of(&second);
     assert_eq!(second["status"], json!("succeeded"));

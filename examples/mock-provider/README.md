@@ -29,19 +29,19 @@ node examples/mock-provider/provider-plugin.mjs   # interactive JSONL REPL
 
 | method | request params | result |
 | ------ | -------------- | ------ |
-| `provider.manifest` | — | `{ protocol, name, id, version, models: [id…], modelDescriptors, capabilities, configSchema }` |
+| `provider.manifest` | — | `ProviderManifest` with `models: ProviderModelDesc[]` and `config_schema` |
 | `provider.catalog` | `{ config: { apiKey?, allowAnonymous? } }` | `{ provider, version, available_models, models: [ProviderModelDesc & { available }] }` |
-| `provider.submit` | `{ model, kind, input, turn_id?, idempotency_key?, config? }` | `{ turn_id, status: "queued", operation_id, model }` |
-| `provider.status` | `{ operation_id \| operationId \| turn_id, staging_dir? }` | first poll `{ status: "running", progress: 50 }`, second poll `{ status: "succeeded", artifacts: [ProviderArtifactRef] }` |
-| `provider.cancel` | `{ operation_id \| operationId \| turn_id }` | `{ cancelled: true }` |
+| `provider.submit` | `{ config, request: ProviderSubmitRequest }` | `ProviderSubmitResult` |
+| `provider.status` | `{ config, operation, staging_dir }` | `ProviderStatusResult` |
+| `provider.cancel` | `{ config, operation }` | `{ cancelled: true }` |
 
 The two models are `mock-image-v1` (`image/png`) and `mock-video-v1`
 (`video/mp4`). `available` is `true` when `config.apiKey` is a non-empty string
 or `config.allowAnonymous === true`.
 
-`provider.submit` derives a **deterministic** `operation_id` (`op-<sha256/16>`)
-from the canonicalized `{model, kind, input, idempotency_key}`, so re-submitting
-the same request is idempotent.
+The provider derives a deterministic internal operation from the canonicalized
+submit request, so re-submitting the same request is idempotent. The wire uses
+the returned `turn_id` as the `operation` value for status and cancel.
 
 ## Artifacts are never inlined
 
@@ -51,17 +51,4 @@ returns only a reference. The image is a genuine 70-byte 1x1 PNG; the "video" is
 a structurally valid `ftyp`+`mdat` MP4 container. `size` comes from `stat(2)` and
 `checksum` is the real SHA-256 digest of the bytes on disk.
 
-`checksum` is emitted as **bare lowercase hex** (per the example spec). Because
-`crates/woohaa3-protocol/src/provider.rs` *suggests* a `sha256:<hex>` spelling,
-the artifact also carries `checksum_hex`, `checksum_algorithm`, and
-`checksum_prefixed` for consumers of either convention.
-
-## Deliberate wire notes
-
-- `ProviderManifest` in `provider.rs` names its identity field `name`; this
-  plugin emits both `name` and `id` (the extension id).
-- The example spec asks the manifest `models` to be a string-id list, so it is
-  emitted as `["mock-image-v1", "mock-video-v1"]`, with the full
-  `ProviderModelDesc` objects alongside as `modelDescriptors`.
-- All responses may carry extra fields; the protocol structs are tolerant of
-  unknown fields by design.
+`checksum` is emitted as bare lowercase hex.

@@ -48,11 +48,11 @@ enum CommandLine {
 }
 #[derive(Args, Clone)]
 struct RuntimeArgs {
-    #[arg(long, default_value = ".woohaa3-state")]
+    #[arg(long, global = true, default_value = ".woohaa3-state")]
     state: PathBuf,
-    #[arg(long, default_value = "default")]
+    #[arg(long, global = true, default_value = "default")]
     workspace_key: String,
-    #[arg(long = "ext-dir")]
+    #[arg(long = "ext-dir", global = true)]
     ext_dir: Vec<PathBuf>,
 }
 #[derive(Args)]
@@ -718,7 +718,34 @@ async fn direct_media(a: MediaCommand) -> Result<(), String> {
             out(json!({"job_id": job_id, "provider_result": result}))?
         },
         MediaAction::Status { job } => out(s.kernel.state_store().unwrap().media_job(&job).map_err(|e| e.to_string())?)?,
-        MediaAction::Cancel { provider, operation } => out(provider_cancel(&s, &json!({"provider":provider,"operation":operation})).await.map_err(|(_, e)| e)?)?,
+        MediaAction::Cancel { provider, operation } => {
+            let result = provider_cancel(
+                &s,
+                &json!({"provider":provider,"operation":operation}),
+            )
+            .await
+            .map_err(|(_, e)| e)?;
+            if let Some(mut job) = s
+                .kernel
+                .state_store()
+                .unwrap()
+                .media_job_by_turn(&operation)
+                .map_err(|e| e.to_string())?
+            {
+                job.status = "cancelled".into();
+                job.media_state = "cancelled".into();
+                job.updated_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or_default();
+                s.kernel
+                    .state_store()
+                    .unwrap()
+                    .upsert_media_job(&job)
+                    .map_err(|e| e.to_string())?;
+            }
+            out(result)?
+        },
     }
     Ok(())
 }

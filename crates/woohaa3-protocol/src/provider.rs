@@ -46,6 +46,9 @@ pub struct ProviderManifest {
     /// 可选的能力标签，例如 `image-generation`、`streaming`。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Provider configuration schema, expressed as JSON Schema.
+    #[serde(default)]
+    pub config_schema: Value,
 }
 
 impl ProviderManifest {
@@ -58,6 +61,7 @@ impl ProviderManifest {
             description: None,
             models: Vec::new(),
             capabilities: Vec::new(),
+            config_schema: Value::Null,
         }
     }
 
