@@ -91,6 +91,7 @@ pub fn turn_view(turn: &woohaa3_kernel::AgentTurn) -> Value {
 pub fn query_turn(kernel: &RuntimeKernel, params: &Value) -> Result<Value, (i32, String)> {
     let turn_id = params
         .get("turn_id")
+        .or_else(|| params.get("turnId"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| invalid("turn_id is required"))?;
@@ -900,12 +901,14 @@ pub async fn run_turn(
 ) -> Result<Value, (i32, String)> {
     let session = params
         .get("session_id")
+        .or_else(|| params.get("sessionId"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .unwrap_or("default")
         .to_owned();
     let turn = params
         .get("turn_id")
+        .or_else(|| params.get("turnId"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
@@ -1033,9 +1036,12 @@ pub async fn cancel_turn(
     active: &ActiveMap,
     params: &Value,
 ) -> Result<Value, (i32, String)> {
-    let turn_id = non_empty(params, "turn_id").ok_or_else(|| invalid("turn_id is required"))?;
+    let turn_id = non_empty(params, "turn_id")
+        .or_else(|| non_empty(params, "turnId"))
+        .ok_or_else(|| invalid("turn_id is required"))?;
     let session = params
         .get("session_id")
+        .or_else(|| params.get("sessionId"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .unwrap_or("default");

@@ -722,19 +722,37 @@ async fn run_turn(s: Arc<AppState>, q: Value) -> Result<Value, (i32, String)> {
     engine_turn::run_turn(s.kernel.clone(), s.active.clone(), s.herdr.clone(), q).await
 }
 fn events(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
+    let tt = q
+        .get("turn_id")
+        .or_else(|| q.get("turnId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or((-32602, "turn_id is required".to_owned()))?;
+    let looked_up_session = s
+        .kernel
+        .state_store()
+        .and_then(|st| st.turn(tt).ok().flatten())
+        .map(|t| t.session_id);
     let ss = q
         .get("session_id")
+        .or_else(|| q.get("sessionId"))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(looked_up_session.as_deref())
         .unwrap_or("default");
-    let tt = need(q, "turn_id")?;
-    let since = q.get("since").and_then(Value::as_u64).unwrap_or(0);
+    let since = q
+        .get("since")
+        .or_else(|| q.get("after"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let e = s
         .kernel
         .rollout_log()
         .ok_or((-32603, "kernel is not opened".into()))?
         .replay_since(ss, tt, since)
         .map_err(internal)?;
-    Ok(json!({"events":e}))
+    let cursor = e.last().map(|ev| ev.cursor).unwrap_or(since);
+    Ok(json!({"events": e, "cursor": cursor}))
 }
 fn workspace(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
     let spec: PrepareWorkspaceSpec =
@@ -745,16 +763,6 @@ fn workspace(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
 }
 fn manager(state: &Path, lock: Option<&Path>, pkg_dir: Option<&Path>) -> Result<PackageManager, String> {
     engine_turn::open_package_manager_lenient(state, lock, pkg_dir)
-}
-fn pkg_status(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
-    let id = q.get("id").and_then(Value::as_str).unwrap_or_default();
-    serde_json::to_value(
-        manager(&s.kernel.state_dir, None, None)
-            .map_err(internal)?
-            .status(id)
-            .map_err(internal)?,
-    )
-    .map_err(internal)
 }
 fn desc(d: &ProviderPluginDescriptor) -> Value {
     json!({"extension_id":d.extension_id,"version":d.version,"runtime":format!("{:?}",d.runtime),"entry":d.entry,"revision":d.revision,"config_prefix":d.config_prefix})

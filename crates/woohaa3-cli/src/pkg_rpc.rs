@@ -86,6 +86,7 @@ pub struct InflightInstall {
     pub received: u64,
     pub total: u64,
     pub cancel: Arc<AtomicBool>,
+    #[allow(dead_code)]
     pub started_at: Instant,
     pub done_sender: broadcast::Sender<Result<Value, String>>,
 }
