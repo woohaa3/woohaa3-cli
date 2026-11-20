@@ -2,7 +2,8 @@
 //!
 //! * `AGENTS.md` —— 角色指导模板，**显式声明"发现 ≠ 授权"**；
 //! * `.woohaa3/canvas.md` —— `woohaa3-canvas` 命令参考；
-//! * `.woohaa3/bin/woohaa3-canvas` —— 转发到 `woohaa3-cli canvas "$@"` 的 0755 shell wrapper。
+//! * `.woohaa3/bin/woohaa3-canvas` —— 转发到 `woohaa3-cli canvas "$@"` 的 0755 shell wrapper；
+//!   可选地把 `woohaa3-cli` 固定为绝对路径（见 [`render_canvas_wrapper_with_bin`]）。
 
 use std::fmt::Write as _;
 
@@ -184,7 +185,26 @@ wrapper 会注入以下变量：
 }
 
 /// 渲染 `.woohaa3/bin/woohaa3-canvas`。
+///
+/// 向后兼容入口：等价于 [`render_canvas_wrapper_with_bin`] 传入 `cli_bin = None`，
+/// 末行保持 `exec woohaa3-cli canvas "$@"`（依赖 `PATH` 解析）。
 pub fn render_canvas_wrapper(layout: &WorkspaceLayout, manifest: &WorkspaceManifest) -> String {
+    render_canvas_wrapper_with_bin(layout, manifest, None)
+}
+
+/// 渲染 `.woohaa3/bin/woohaa3-canvas`，并可选地固定 `woohaa3-cli` 二进制路径。
+///
+/// * `cli_bin` 为 `Some(bin)` 且 `bin.trim()` 非空时，末行生成
+///   `exec <sh_quote(bin)> canvas "$@"`，从而不依赖 `PATH` 与具体安装位置；
+/// * `None` 或空白串时回退为 `exec woohaa3-cli canvas "$@"`。
+///
+/// 所有环境变量导出（`WOOHAA3_MANIFEST` / `WOOHAA3_WORKSPACE_ROOT` /
+/// `WOOHAA3_TURN_SOCKET` 等）与旧版本完全一致。
+pub fn render_canvas_wrapper_with_bin(
+    layout: &WorkspaceLayout,
+    manifest: &WorkspaceManifest,
+    cli_bin: Option<&str>,
+) -> String {
     let manifest_path = layout.manifest_path();
     let scope = manifest.tool_scope.join(":");
     let turn_socket = manifest.turn_socket.as_deref().unwrap_or("");
@@ -213,7 +233,11 @@ pub fn render_canvas_wrapper(layout: &WorkspaceLayout, manifest: &WorkspaceManif
         "export WOOHAA3_CANVAS_ID={}",
         sh_quote(&manifest.canvas_id)
     );
-    let _ = writeln!(out, "export WOOHAA3_RUN_KEY={}", sh_quote(&manifest.run_key));
+    let _ = writeln!(
+        out,
+        "export WOOHAA3_RUN_KEY={}",
+        sh_quote(&manifest.run_key)
+    );
     let _ = writeln!(
         out,
         "export WOOHAA3_REQUEST_ID={}",
@@ -231,7 +255,12 @@ pub fn render_canvas_wrapper(layout: &WorkspaceLayout, manifest: &WorkspaceManif
     );
     let _ = writeln!(out, "export WOOHAA3_TOOL_SCOPE={}", sh_quote(&scope));
     out.push('\n');
-    out.push_str("exec woohaa3-cli canvas \"$@\"\n");
+    match cli_bin.filter(|bin| !bin.trim().is_empty()) {
+        Some(bin) => {
+            let _ = writeln!(out, "exec {} canvas \"$@\"", sh_quote(bin));
+        }
+        None => out.push_str("exec woohaa3-cli canvas \"$@\"\n"),
+    }
     out
 }
 
@@ -319,6 +348,68 @@ mod tests {
         assert!(text.contains("WOOHAA3_MANIFEST='/ws/acct_1/cv_1/.woohaa3/manifest.json'"));
         assert!(text.contains("WOOHAA3_TURN_SOCKET='/tmp/turn.sock'"));
         assert!(text.contains("WOOHAA3_TOOL_SCOPE='canvas.read:canvas.write:drafts'"));
+    }
+
+    #[test]
+    fn wrapper_with_bin_pins_absolute_path_and_keeps_env_exports() {
+        let layout = WorkspaceLayout::for_canvas("/ws", "acct_1", "cv_1").unwrap();
+        let text = render_canvas_wrapper_with_bin(
+            &layout,
+            &manifest(Some("worker")),
+            Some("/opt/woohaa3/bin/woohaa3-cli"),
+        );
+        assert!(
+            text.contains("exec '/opt/woohaa3/bin/woohaa3-cli' canvas \"$@\""),
+            "{text}"
+        );
+        assert!(!text.contains("exec woohaa3-cli canvas"));
+        // 环境变量导出保持不变。
+        assert!(text.contains("WOOHAA3_MANIFEST='/ws/acct_1/cv_1/.woohaa3/manifest.json'"));
+        assert!(text.contains("WOOHAA3_WORKSPACE_ROOT='/ws/acct_1/cv_1'"));
+        assert!(text.contains("WOOHAA3_TURN_SOCKET='/tmp/turn.sock'"));
+        assert!(text.contains("WOOHAA3_TOOL_SCOPE='canvas.read:canvas.write:drafts'"));
+        assert!(text.ends_with("exec '/opt/woohaa3/bin/woohaa3-cli' canvas \"$@\"\n"));
+    }
+
+    #[test]
+    fn wrapper_with_bin_quotes_paths_containing_spaces() {
+        let layout = WorkspaceLayout::for_canvas("/ws", "acct_1", "cv_1").unwrap();
+        let text = render_canvas_wrapper_with_bin(
+            &layout,
+            &manifest(Some("worker")),
+            Some("/tmp/my dir/woohaa3-cli"),
+        );
+        assert!(
+            text.contains("exec '/tmp/my dir/woohaa3-cli' canvas \"$@\""),
+            "{text}"
+        );
+        assert!(text.contains("WOOHAA3_MANIFEST="));
+    }
+
+    #[test]
+    fn wrapper_with_bin_falls_back_for_none_and_blank() {
+        let layout = WorkspaceLayout::for_canvas("/ws", "acct_1", "cv_1").unwrap();
+        for cli_bin in [None, Some(""), Some("   ")] {
+            let text = render_canvas_wrapper_with_bin(&layout, &manifest(Some("worker")), cli_bin);
+            assert!(
+                text.contains("exec woohaa3-cli canvas \"$@\"\n"),
+                "cli_bin={cli_bin:?} -> {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_with_bin_escapes_embedded_single_quotes() {
+        let layout = WorkspaceLayout::for_canvas("/ws", "acct_1", "cv_1").unwrap();
+        let text = render_canvas_wrapper_with_bin(
+            &layout,
+            &manifest(Some("worker")),
+            Some("/tmp/it's/woohaa3-cli"),
+        );
+        assert!(
+            text.contains("exec '/tmp/it'\\''s/woohaa3-cli' canvas \"$@\""),
+            "{text}"
+        );
     }
 
     #[test]

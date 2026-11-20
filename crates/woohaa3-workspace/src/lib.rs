@@ -34,7 +34,7 @@ pub use manifest::{MANIFEST_SCHEMA_VERSION, WorkspaceManifest};
 pub use path::{path_within, safe_resolve_inside};
 pub use templates::{
     GENERIC_ROLE_GUIDANCE, RoleGuidance, render_agents_md, render_canvas_md, render_canvas_wrapper,
-    role_guidance,
+    render_canvas_wrapper_with_bin, role_guidance,
 };
 
 /// 文件系统辅助（原子写入 / 可执行位）在 crate 根部直接可达。

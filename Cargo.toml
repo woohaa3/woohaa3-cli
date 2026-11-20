@@ -10,6 +10,7 @@ members = [
     "crates/woohaa3-workspace",
     "crates/woohaa3-provider-host",
     "crates/woohaa3-proc",
+    "crates/woohaa3-engines",
 ]
 
 [workspace.package]
@@ -27,6 +28,7 @@ woohaa3-pkg = { path = "crates/woohaa3-pkg" }
 woohaa3-workspace = { path = "crates/woohaa3-workspace" }
 woohaa3-provider-host = { path = "crates/woohaa3-provider-host" }
 woohaa3-proc = { path = "crates/woohaa3-proc" }
+woohaa3-engines = { path = "crates/woohaa3-engines" }
 herdr-core = { path = "vendor/herdr-core/crates/herdr-core" }
 
 # --- 共享第三方依赖（统一版本与 feature，各 crate 用 `x.workspace = true` 继承）---

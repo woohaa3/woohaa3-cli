@@ -9,7 +9,8 @@
 //! 模块划分：
 //!
 //! * [`jsonrpc`] — JSON-RPC 2.0 wire types 与 JSONL（行分隔 JSON）编解码。
-//! * [`execution`] — turn / 事件游标语义：`TurnKind`、`TurnStatus`、`EventEnvelope`。
+//! * [`execution`] — turn / 事件游标语义：`TurnKind`、`TurnStatus`、`EventEnvelope`，
+//!   以及引擎接入 wire types（`EngineKind`、端点 / 安装 / workspace 规格、规范化事件）。
 //! * [`provider`] — `woohaa3-provider-v1` 插件协议：manifest、submit、status、artifact。
 //!
 //! 所有对外类型都通过 `serde` 派生 `Serialize` / `Deserialize`，字段名即 wire
@@ -19,14 +20,18 @@ pub mod execution;
 pub mod jsonrpc;
 pub mod provider;
 
-pub use execution::{EventEnvelope, EventEnvelopeV2, TurnKind, TurnStatus};
+pub use execution::{
+    EngineEndpointConfig, EngineInstallOptions, EngineKind, EventEnvelope, EventEnvelopeV2,
+    McpEndpointConfig, NormalizedTurnEvent, ParseEngineKindError, ParseWireApiError, TurnKind,
+    TurnStatus, WireApi, WorkspaceRunSpec,
+};
 pub use jsonrpc::{
-    JSONRPC_VERSION, JsonRpcError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, RequestId,
-    RpcErrorCode, decode_jsonl_line, decode_message, encode_jsonl_line,
+    decode_jsonl_line, decode_message, encode_jsonl_line, JsonRpcError, JsonRpcMessage,
+    JsonRpcRequest, JsonRpcResponse, RequestId, RpcErrorCode, JSONRPC_VERSION,
 };
 pub use provider::{
-    PROVIDER_PROTOCOL_V1, ProviderArtifactRef, ProviderManifest, ProviderModelDesc,
-    ProviderStatusResult, ProviderSubmitRequest, ProviderSubmitResult,
+    ProviderArtifactRef, ProviderManifest, ProviderModelDesc, ProviderStatusResult,
+    ProviderSubmitRequest, ProviderSubmitResult, PROVIDER_PROTOCOL_V1,
 };
 
 /// 协议层错误：序列化失败、非法 JSON-RPC 报文、非法事件 payload。
@@ -70,6 +75,9 @@ mod tests {
         // 保证每个模块的核心类型都从 crate 根可访问（供其它 crate 直接使用）。
         let _ = TurnKind::Agent;
         let _ = TurnStatus::Unknown;
+        let _ = EngineKind::Codex;
+        let _ = WireApi::Responses;
+        let _ = NormalizedTurnEvent::Cancelled { reason: None };
         let _ = RpcErrorCode::PARSE_ERROR;
         assert_eq!(JSONRPC_VERSION, "2.0");
         assert_eq!(PROVIDER_PROTOCOL_V1, "woohaa3-provider-v1");

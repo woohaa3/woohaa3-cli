@@ -1954,6 +1954,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "woohaa3-engines"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+ "woohaa3-proc",
+ "woohaa3-protocol",
+]
+
+[[package]]
 name = "woohaa3-herdr"
 version = "0.1.0"
 dependencies = [

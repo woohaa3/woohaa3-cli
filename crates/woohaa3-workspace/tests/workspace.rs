@@ -101,6 +101,79 @@ fn prepare_creates_full_layout_with_executable_wrapper() {
 }
 
 #[test]
+fn prepare_pins_cli_bin_into_wrapper_with_quoting() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = CanvasWorkspaceManager::new(dir.path());
+    let prepared = manager
+        .prepare_run_workspace(spec().with_cli_bin("/tmp/my dir/woohaa3-cli"))
+        .unwrap();
+
+    let wrapper = fs::read_to_string(&prepared.canvas_bin_path).unwrap();
+    assert!(wrapper.starts_with("#!/bin/sh\n"));
+    assert!(
+        wrapper.contains("exec '/tmp/my dir/woohaa3-cli' canvas \"$@\"\n"),
+        "{wrapper}"
+    );
+    assert!(!wrapper.contains("exec woohaa3-cli canvas"));
+    // 环境变量导出仍然完整。
+    assert!(wrapper.contains(&format!(
+        "WOOHAA3_MANIFEST='{}'",
+        prepared.manifest_path.display()
+    )));
+    assert!(wrapper.contains("WOOHAA3_WORKSPACE_ROOT="));
+    assert!(wrapper.contains("WOOHAA3_TURN_SOCKET='/tmp/woohaa3/turn-1.sock'"));
+    assert!(wrapper.contains("WOOHAA3_TOOL_SCOPE='canvas.read:canvas.write:drafts'"));
+}
+
+#[test]
+fn prepare_without_cli_bin_remains_backward_compatible() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = CanvasWorkspaceManager::new(dir.path());
+    let prepared = manager.prepare_run_workspace(spec()).unwrap();
+
+    let wrapper = fs::read_to_string(&prepared.canvas_bin_path).unwrap();
+    assert!(
+        wrapper.contains("exec woohaa3-cli canvas \"$@\"\n"),
+        "{wrapper}"
+    );
+}
+
+#[test]
+fn spec_cli_bin_is_rejected_when_blank_or_nul() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = CanvasWorkspaceManager::new(dir.path());
+
+    for bad in ["", "   ", "/tmp/woohaa3\0cli"] {
+        let mut evil = spec();
+        evil.cli_bin = Some(bad.to_owned());
+        assert!(
+            manager.prepare_run_workspace(evil).is_err(),
+            "cli_bin={bad:?} must be rejected"
+        );
+    }
+    // 未创建任何 canvas 目录。
+    assert!(!dir.path().join("acct_1").exists());
+}
+
+#[test]
+fn spec_cli_bin_round_trips_through_serde() {
+    let pinned = spec().with_cli_bin("/opt/woohaa3/bin/woohaa3-cli");
+    let json = serde_json::to_string(&pinned).unwrap();
+    assert!(json.contains("\"cli_bin\":\"/opt/woohaa3/bin/woohaa3-cli\""));
+    let back: PrepareWorkspaceSpec = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        back.cli_bin.as_deref(),
+        Some("/opt/woohaa3/bin/woohaa3-cli")
+    );
+
+    // 未设置时字段被跳过，且反序列化回 None。
+    let json = serde_json::to_string(&spec()).unwrap();
+    assert!(!json.contains("cli_bin"));
+    let back: PrepareWorkspaceSpec = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.cli_bin, None);
+}
+
+#[test]
 fn repeated_prepare_is_idempotent_and_frozen_fields_are_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let manager = CanvasWorkspaceManager::new(dir.path());
@@ -245,6 +318,66 @@ fn wrapper_is_valid_shell_and_forwards_to_cli() {
         "{stdout}"
     );
     assert!(stdout.contains("owner:acct_1"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn wrapper_with_pinned_cli_bin_executes_path_with_spaces() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !Path::new("/bin/sh").exists() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let manager = CanvasWorkspaceManager::new(dir.path().join("ws"));
+
+    // stub 二进制放在带空格的目录里，确保 wrapper 的引号转义真的可用。
+    let bin_dir = dir.path().join("my dir");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let stub = bin_dir.join("woohaa3-cli");
+    fs::write(
+        &stub,
+        "#!/bin/sh\n\
+         printf 'argv:%s\\n' \"$*\"\n\
+         printf 'manifest:%s\\n' \"$WOOHAA3_MANIFEST\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prepared = manager
+        .prepare_run_workspace(spec().with_cli_bin(stub.to_string_lossy().to_string()))
+        .unwrap();
+
+    // 语法检查。
+    let syntax = std::process::Command::new("/bin/sh")
+        .arg("-n")
+        .arg(&prepared.canvas_bin_path)
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "wrapper is not valid sh: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    // 完全清空 PATH：只有 wrapper 里的绝对路径能生效。
+    let output = std::process::Command::new(&prepared.canvas_bin_path)
+        .args(["context", "show"])
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "wrapper failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("argv:canvas context show"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("manifest:{}", prepared.manifest_path.display())),
+        "{stdout}"
+    );
 }
 
 #[cfg(unix)]

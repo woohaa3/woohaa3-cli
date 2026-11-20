@@ -111,7 +111,12 @@ impl CanvasWorkspaceManager {
         )?;
         fsx::write_executable(
             &layout.canvas_bin_path(),
-            templates::render_canvas_wrapper(&layout, &render_manifest).as_bytes(),
+            templates::render_canvas_wrapper_with_bin(
+                &layout,
+                &render_manifest,
+                spec.cli_bin.as_deref(),
+            )
+            .as_bytes(),
         )?;
 
         Ok(PreparedWorkspace {
@@ -274,6 +279,9 @@ pub struct PrepareWorkspaceSpec {
     /// 覆盖角色模板 body（可选，测试 / 定制用）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_guidance: Option<String>,
+    /// 指定 `woohaa3-cli` 二进制绝对路径（写入 `.woohaa3/bin/woohaa3-canvas` 包装脚本）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_bin: Option<String>,
 }
 
 impl PrepareWorkspaceSpec {
@@ -297,6 +305,7 @@ impl PrepareWorkspaceSpec {
             role: "worker".to_owned(),
             turn_socket: None,
             role_guidance: None,
+            cli_bin: None,
         }
     }
 
@@ -325,6 +334,12 @@ impl PrepareWorkspaceSpec {
     /// 覆盖角色指导 body。
     pub fn with_role_guidance(mut self, guidance: impl Into<String>) -> Self {
         self.role_guidance = Some(guidance.into());
+        self
+    }
+
+    /// 指定 `woohaa3-cli` 二进制绝对路径，写入 wrapper 的 `exec` 行。
+    pub fn with_cli_bin(mut self, cli_bin: impl Into<String>) -> Self {
+        self.cli_bin = Some(cli_bin.into());
         self
     }
 
@@ -379,6 +394,16 @@ impl PrepareWorkspaceSpec {
             return Err(WorkspaceError::InvalidSegment {
                 field: "turn_socket",
                 value: socket.clone(),
+                reason: "must be non-empty and NUL-free",
+            });
+        }
+
+        if let Some(cli_bin) = &self.cli_bin
+            && (cli_bin.trim().is_empty() || cli_bin.contains('\0'))
+        {
+            return Err(WorkspaceError::InvalidSegment {
+                field: "cli_bin",
+                value: cli_bin.clone(),
                 reason: "must be non-empty and NUL-free",
             });
         }
@@ -448,7 +473,53 @@ mod tests {
         bad.turn_socket = Some(String::new());
         assert!(bad.validate().is_err());
 
+        let mut bad = spec();
+        bad.cli_bin = Some(String::new());
+        assert!(bad.validate().is_err());
+
+        let mut bad = spec();
+        bad.cli_bin = Some("   ".into());
+        assert!(bad.validate().is_err());
+
+        let mut bad = spec();
+        bad.cli_bin = Some("/opt/woohaa3\0/bin".into());
+        assert!(bad.validate().is_err());
+
+        spec()
+            .with_cli_bin("/opt/woohaa3/bin/woohaa3-cli")
+            .validate()
+            .unwrap();
+
         spec().validate().unwrap();
+    }
+
+    #[test]
+    fn prepare_writes_pinned_cli_bin_into_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CanvasWorkspaceManager::new(dir.path());
+
+        let prepared = manager
+            .prepare_run_workspace(spec().with_cli_bin("/tmp/my dir/woohaa3-cli"))
+            .unwrap();
+        let wrapper = fs::read_to_string(&prepared.canvas_bin_path).unwrap();
+        assert!(
+            wrapper.contains("exec '/tmp/my dir/woohaa3-cli' canvas \"$@\""),
+            "{wrapper}"
+        );
+        assert!(wrapper.contains("WOOHAA3_MANIFEST="));
+    }
+
+    #[test]
+    fn prepare_without_cli_bin_stays_backward_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CanvasWorkspaceManager::new(dir.path());
+
+        let prepared = manager.prepare_run_workspace(spec()).unwrap();
+        let wrapper = fs::read_to_string(&prepared.canvas_bin_path).unwrap();
+        assert!(
+            wrapper.contains("exec woohaa3-cli canvas \"$@\"\n"),
+            "{wrapper}"
+        );
     }
 
     #[test]
