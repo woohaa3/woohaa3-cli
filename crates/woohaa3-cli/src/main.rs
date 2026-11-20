@@ -2,6 +2,7 @@ mod canvas_cmd;
 mod engine_turn;
 mod host_bridge;
 mod ipc;
+mod pkg_rpc;
 mod proc_rpc;
 mod workspace_rpc;
 
@@ -267,6 +268,7 @@ struct AppState {
     active: Arc<engine_turn::ActiveMap>,
     workspaces: Option<Arc<woohaa3_workspace::service::CanvasWorkspacesService>>,
     procs: Arc<proc_rpc::ProcSupervisor>,
+    pkg: Arc<pkg_rpc::PkgRpcController>,
     host_bridge: Option<Arc<host_bridge::HostBridgeClient>>,
     workspace_key: String,
     auth_token: String,
@@ -405,6 +407,7 @@ impl AppState {
             state_store,
             kernel.boot_id.clone(),
         ));
+        let pkg = Arc::new(pkg_rpc::PkgRpcController::new(a.state.clone(), None, None));
         let host_bridge_identity = a.host_bridge_identity.clone().or_else(|| {
             std::env::var_os("WOOHAA3_HOST_BRIDGE_IDENTITY")
                 .filter(|v| !v.is_empty())
@@ -432,6 +435,7 @@ impl AppState {
             active: Arc::new(Mutex::new(HashMap::new())),
             workspaces,
             procs,
+            pkg,
             host_bridge,
             workspace_key: a.workspace_key.clone(),
             auth_token,
@@ -564,7 +568,14 @@ async fn route(s: Arc<AppState>, req: JsonRpcRequest, require_auth: bool) -> Jso
         "turn.adopt" => turn_adopt(&s, &q),
         "turn.drain" => turn_drain(&s, &q).await,
         "turn.list" => turn_list(&s, &q),
-        "pkg.ensure" => engine_turn::pkg_ensure(&s.kernel, &q).await,
+        "pkg.ensure" => {
+            if q.get("engine").is_some() && q.get("id").is_none() {
+                engine_turn::pkg_ensure(&s.kernel, &q).await
+            } else {
+                pkg_rpc::dispatch_pkg_rpc(&s.pkg, "pkg.ensure", &q).await
+            }
+        }
+        m if pkg_rpc::is_pkg_rpc_method(m) => pkg_rpc::dispatch_pkg_rpc(&s.pkg, m, &q).await,
         "workspace.prepare" => workspace(&s, &q),
         m if workspace_rpc::is_workspace_rpc_method(m) => {
             return match workspace_rpc::dispatch_workspace_rpc(s.workspaces.as_ref(), m, &q).await
@@ -593,7 +604,6 @@ async fn route(s: Arc<AppState>, req: JsonRpcRequest, require_auth: bool) -> Jso
             canvas_cmd::handle_turn_canvas_rpc(s.host_bridge.as_deref(), lease_id, &req.method, &q)
                 .await
         }
-        "pkg.status" => pkg_status(&s, &q),
         "provider.list" => provider_list(&s).await,
         "provider.reload" => provider_reload(&s).await,
         "provider.manifest" => provider_manifest(&s, &q).await,

@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tar::Archive;
 use thiserror::Error;
@@ -38,6 +40,8 @@ pub enum PackageError {
     EngineNotFound(String),
     #[error("engine_not_installed: {0}")]
     EngineNotInstalled(String),
+    #[error("installation cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -664,6 +668,20 @@ pub struct EngineStatus {
     pub version: Option<String>,
     pub entry: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProbeResult {
+    pub id: String,
+    pub available: bool,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 #[derive(Clone)]
 pub struct PackageManager {
     pub config: PackageStoreConfig,
@@ -800,14 +818,107 @@ impl PackageManager {
         ids.sort();
         ids
     }
-    pub async fn install_engine<F>(
+    pub fn probe_local(&self, id: &str) -> LocalProbeResult {
+        // 1. 先查受管 woohaa3-pkg 目录
+        if let Ok(record) = self.verify_engine(id) {
+            let entry_path = PathBuf::from(&record.entry);
+            if entry_path.is_file() {
+                return LocalProbeResult {
+                    id: id.to_string(),
+                    available: true,
+                    source: "managed".to_string(),
+                    executable_path: Some(record.entry),
+                    version: Some(record.version),
+                    error: None,
+                };
+            }
+        }
+
+        // 2. 查 PATH 及常见用户目录，执行 --version 探针
+        let mut last_error = None;
+        if let Some((path, ver)) = probe_system_executable(id, &mut last_error) {
+            return LocalProbeResult {
+                id: id.to_string(),
+                available: true,
+                source: "system".to_string(),
+                executable_path: Some(path.to_string_lossy().into_owned()),
+                version: ver,
+                error: None,
+            };
+        }
+
+        // 3. 本机未找到
+        LocalProbeResult {
+            id: id.to_string(),
+            available: false,
+            source: "none".to_string(),
+            executable_path: None,
+            version: None,
+            error: last_error.or_else(|| Some(format!("engine `{id}` not found locally"))),
+        }
+    }
+
+    pub fn resolve_managed_node(&self) -> Option<PathBuf> {
+        // 1. WOOHAA3_NODE_BIN 环境变量
+        if let Ok(explicit) = std::env::var("WOOHAA3_NODE_BIN") {
+            let path = PathBuf::from(explicit);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+
+        // 2. lock 文件中的 node 受管包安装路径
+        if self.lock.engines.contains_key("node") {
+            if let Ok(record) = self.verify_engine("node") {
+                let entry_path = PathBuf::from(&record.entry);
+                if entry_path.is_file() {
+                    return Some(entry_path);
+                }
+            }
+        }
+
+        let node_engine_base = self.config.data_dir.join("engines/node");
+        if node_engine_base.is_dir() {
+            if let Ok(entries) = fs::read_dir(&node_engine_base) {
+                for version_entry in entries.flatten() {
+                    let platform_dir = version_entry.path().join(platform_key());
+                    let ready_file = platform_dir.join("ready.json");
+                    if ready_file.is_file() {
+                        if let Ok(record) = serde_json::from_str::<ReadyRecord>(
+                            &fs::read_to_string(&ready_file).unwrap_or_default(),
+                        ) {
+                            let entry_path = PathBuf::from(record.entry);
+                            if entry_path.is_file() {
+                                return Some(entry_path);
+                            }
+                        }
+                    }
+                    let bin_node = platform_dir
+                        .join("bin")
+                        .join(if cfg!(windows) { "node.exe" } else { "node" });
+                    if bin_node.is_file() {
+                        return Some(bin_node);
+                    }
+                }
+            }
+        }
+
+        // 3. PATH 中的 node
+        find_node()
+    }
+
+    pub async fn install_engine_cancellable<F>(
         &self,
         id: &str,
+        cancel: Arc<AtomicBool>,
         mut progress: F,
     ) -> Result<ReadyRecord, PackageError>
     where
         F: FnMut(u64, u64) + Send,
     {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PackageError::Cancelled);
+        }
         let engine = self.engine(id)?;
         let key = platform_key();
         let plan = plan_layout(engine, &key)?;
@@ -820,6 +931,9 @@ impl PackageManager {
         let _guard = StagingGuard(staging.clone());
         fs::create_dir_all(&staging)?;
         fs::create_dir_all(self.config.cache_dir())?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PackageError::Cancelled);
+        }
         let registries = std::iter::once(self.lock.registry.default.clone())
             .chain(self.lock.registry.mirrors.clone())
             .collect::<Vec<_>>();
@@ -840,6 +954,9 @@ impl PackageManager {
         let total = plan.placements.len() as u64;
         let mut done = 0u64;
         for (relative, package_id) in &plan.placements {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PackageError::Cancelled);
+            }
             let pkg = engine
                 .packages
                 .get(package_id)
@@ -850,20 +967,35 @@ impl PackageManager {
             } else {
                 self.download_package(pkg, &ordered, &cache).await?
             };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PackageError::Cancelled);
+            }
             if let Some(integrity) = &pkg.integrity {
                 verify_integrity(&bytes, integrity)?;
             }
             let target = staging.join(relative);
             fs::create_dir_all(&target)?;
             extract_tgz(&bytes, &target)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PackageError::Cancelled);
+            }
             done += 1;
             progress(done, total);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PackageError::Cancelled);
         }
         verify_layout(&staging, engine, &plan)?;
         let entry = self
             .materialize_entry(&staging, &destination, engine, &plan)
             .await?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PackageError::Cancelled);
+        }
         self.run_allowed_scripts(&staging, engine, &plan).await?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PackageError::Cancelled);
+        }
         let native = resolve_native_node_path(&staging)
             .map(|path| remap_path(&staging, &destination, &path));
         let record = ReadyRecord {
@@ -878,6 +1010,9 @@ impl PackageManager {
             staging.join("ready.json"),
             serde_json::to_vec_pretty(&record)?,
         )?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PackageError::Cancelled);
+        }
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -897,6 +1032,18 @@ impl PackageManager {
             fs::rename(&staging, &destination)?;
         }
         Ok(record)
+    }
+
+    pub async fn install_engine<F>(
+        &self,
+        id: &str,
+        progress: F,
+    ) -> Result<ReadyRecord, PackageError>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        self.install_engine_cancellable(id, Arc::new(AtomicBool::new(false)), progress)
+            .await
     }
     async fn download_package(
         &self,
@@ -1097,10 +1244,11 @@ impl PackageManager {
             lease,
         }
     }
-    pub async fn ensure_engine<F>(
+    pub async fn ensure_engine_cancellable<F>(
         &self,
         id: &str,
         auto_install: bool,
+        cancel: Arc<AtomicBool>,
         progress: F,
     ) -> Result<InstalledEngine, PackageError>
     where
@@ -1116,9 +1264,21 @@ impl PackageManager {
         if !auto_install {
             return Err(PackageError::EngineNotInstalled(id.into()));
         }
-        let record = self.install_engine(id, progress).await?;
+        let record = self.install_engine_cancellable(id, cancel, progress).await?;
         let lease = self.acquire_lease(id)?;
         Ok(self.installed_from(id, &record, lease))
+    }
+    pub async fn ensure_engine<F>(
+        &self,
+        id: &str,
+        auto_install: bool,
+        progress: F,
+    ) -> Result<InstalledEngine, PackageError>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        self.ensure_engine_cancellable(id, auto_install, Arc::new(AtomicBool::new(false)), progress)
+            .await
     }
     pub fn verify_engine(&self, id: &str) -> Result<ReadyRecord, PackageError> {
         let dir = self.engine_dir(id)?;
@@ -1184,11 +1344,141 @@ fn find_node() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    let mut search_dirs = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(home) = home {
+        for dir in [
+            home.join(".nvm/current/bin"),
+            home.join(".asdf/shims"),
+            home.join(".fnm/current/bin"),
+            home.join(".volta/bin"),
+            home.join(".local/bin"),
+        ] {
+            if dir.is_dir() && !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        for dir in [
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ] {
+            if dir.is_dir() && !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+    for dir in search_dirs {
         let candidate = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
         if candidate.is_file() {
             return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_system_executable(
+    id: &str,
+    last_error: &mut Option<String>,
+) -> Option<(PathBuf, Option<String>)> {
+    let mut names = vec![id.to_string()];
+    if cfg!(windows) {
+        names.push(format!("{id}.cmd"));
+        names.push(format!("{id}.exe"));
+        names.push(format!("{id}.bat"));
+    }
+
+    let mut search_dirs = Vec::new();
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+
+    if let Some(home) = home {
+        let candidates = [
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+            home.join(".npm-global/bin"),
+            home.join("bin"),
+            home.join(".volta/bin"),
+            home.join(".nvm/current/bin"),
+            home.join(".asdf/shims"),
+            home.join(".fnm/current/bin"),
+        ];
+        for dir in candidates {
+            if dir.is_dir() && !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        for dir in [
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ] {
+            if dir.is_dir() && !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    for dir in search_dirs {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                match std::process::Command::new(&candidate)
+                    .arg("--version")
+                    .output()
+                {
+                    Ok(output) if output.status.success() => {
+                        let text = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&output.stdout),
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                        let ver = text
+                            .lines()
+                            .next()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        return Some((candidate, ver));
+                    }
+                    Ok(output) => {
+                        *last_error = Some(format!(
+                            "version probe exited non-zero status {}",
+                            output.status
+                        ));
+                    }
+                    Err(e) => {
+                        *last_error = Some(format!("version probe execution failed: {e}"));
+                    }
+                }
+            }
         }
     }
     None
@@ -1870,5 +2160,106 @@ mod tests {
         pkg_manager.install_engine("app", |_, _| {}).await.unwrap();
         assert_eq!(heads.load(Ordering::SeqCst), 2, "probe must not scale with package count");
         assert!(gets.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn probe_local_and_resolve_node() {
+        let bytes = tarball("demo", "1.0.0");
+        let digest = STANDARD.encode(Sha512::digest(&bytes));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_bytes = bytes.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let body = server_bytes.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let package = locked("demo", "1.0.0", &format!("sha512-{digest}"), vec![]);
+        let mut packages = HashMap::new();
+        packages.insert("demo@1.0.0".into(), package);
+        let engine = engine_with("demo", "demo", "1.0.0", "node", serde_json::json!({"file":"index.js"}), packages, None);
+        let data = tempdir().unwrap();
+        let pkg_manager = manager(data.path(), address, vec![], HashMap::from([(String::from("demo"), engine)]));
+
+        // 1. 未安装时探测
+        let probe_before = pkg_manager.probe_local("demo");
+        assert_eq!(probe_before.source, "none");
+        assert!(!probe_before.available);
+
+        // 2. 安装后探测应为 managed
+        pkg_manager.install_engine("demo", |_, _| {}).await.unwrap();
+        let probe_after = pkg_manager.probe_local("demo");
+        assert_eq!(probe_after.source, "managed");
+        assert!(probe_after.available);
+        assert_eq!(probe_after.version.as_deref(), Some("1.0.0"));
+
+        // 3. 探测 mock 的 system 程序
+        let bin_dir = tempdir().unwrap();
+        let mock_cli = bin_dir.path().join("my-custom-cli");
+        fs::write(&mock_cli, "#!/bin/sh\necho 3.2.1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock_cli, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _guard = ENV_LOCK.lock().unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let new_path = std::env::join_paths(std::iter::once(bin_dir.path().to_path_buf()).chain(std::env::split_paths(&old_path))).unwrap();
+        unsafe { std::env::set_var("PATH", &new_path) };
+
+        let sys_probe = pkg_manager.probe_local("my-custom-cli");
+        assert_eq!(sys_probe.source, "system");
+        assert!(sys_probe.available);
+        assert_eq!(sys_probe.version.as_deref(), Some("3.2.1"));
+
+        // 4. resolve_managed_node 测试
+        let fake_node = bin_dir.path().join("mock-node");
+        fs::write(&fake_node, "#!/bin/sh\necho node-v20\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe { std::env::set_var("WOOHAA3_NODE_BIN", &fake_node) };
+        assert_eq!(pkg_manager.resolve_managed_node().as_deref(), Some(fake_node.as_path()));
+        unsafe { std::env::remove_var("WOOHAA3_NODE_BIN") };
+        unsafe { std::env::set_var("PATH", &old_path) };
+        drop(_guard);
+    }
+
+    #[tokio::test]
+    async fn cancellable_install_cleans_staging() {
+        let bytes = tarball("demo2", "1.0.0");
+        let digest = STANDARD.encode(Sha512::digest(&bytes));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let package = locked("demo2", "1.0.0", &format!("sha512-{digest}"), vec![]);
+        let mut packages = HashMap::new();
+        packages.insert("demo2@1.0.0".into(), package);
+        let engine = engine_with("demo2", "demo2", "1.0.0", "node", serde_json::json!({"file":"index.js"}), packages, None);
+        let data = tempdir().unwrap();
+        let pkg_manager = manager(data.path(), address, vec![], HashMap::from([(String::from("demo2"), engine)]));
+
+        let cancel = Arc::new(AtomicBool::new(true)); // 一开始就 cancel
+        let result = pkg_manager.install_engine_cancellable("demo2", cancel, |_, _| {}).await;
+        assert!(matches!(result, Err(PackageError::Cancelled)));
+
+        // 验证没有遗留 staging 目录
+        let engines_dir = data.path().join("engines");
+        if engines_dir.exists() {
+            for entry in fs::read_dir(engines_dir).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.starts_with(".staging-"), "staging dir must be cleaned on cancel: {name}");
+            }
+        }
     }
 }

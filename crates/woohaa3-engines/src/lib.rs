@@ -18,8 +18,12 @@ pub mod claude;
 pub mod codex;
 pub mod dsh;
 pub mod home;
+pub mod local_servers;
+pub mod oauth;
 pub mod opencode;
 pub mod redact;
+pub mod remote_http;
+pub mod sdk_bridge;
 
 pub use home::IsolatedEngineHome;
 pub use redact::{Redactor, SecretString, validate_base_url};

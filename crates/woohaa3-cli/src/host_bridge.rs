@@ -2,6 +2,8 @@
 //!
 //! 规范参考：`docs/protocols/host-bridge-v1.md`
 
+#![allow(dead_code)]
+
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -385,6 +387,18 @@ impl HostBridgeClient {
             params = json!({ "leaseId": lease_id });
         }
         self.call("media.read", params).await
+    }
+}
+
+impl woohaa3_engines::sdk_bridge::HostBridgeInvoker for HostBridgeClient {
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, woohaa3_engines::sdk_bridge::BridgeInvokeError> {
+        HostBridgeClient::call(self, method, params).await.map_err(|err| {
+            woohaa3_engines::sdk_bridge::BridgeInvokeError::new(err.code, err.message)
+        })
     }
 }
 
