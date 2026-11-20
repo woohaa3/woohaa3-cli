@@ -1,26 +1,28 @@
-use clap::{Args, Parser, Subcommand};
+mod engine_turn;
+
+use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io,
+    io::{self, BufRead},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    process::Command,
     sync::{Mutex, Notify},
 };
 use uuid::Uuid;
 use woohaa3_kernel::RuntimeKernel;
-use woohaa3_pkg::{NodeConfig, PackageManager, PackageStoreConfig, RegistryConfig, RuntimeNpmLock};
+use woohaa3_pkg::PackageManager;
 use woohaa3_protocol::{
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId, RpcErrorCode, TurnKind, TurnStatus,
+    EngineKind, JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId, RpcErrorCode, WireApi,
 };
 use woohaa3_provider_host::{ProviderHost, ProviderPluginDescriptor, scan_provider_plugins};
 use woohaa3_workspace::{CanvasWorkspaceManager, PrepareWorkspaceSpec};
@@ -103,6 +105,60 @@ struct AgentRun {
     executor: String,
     #[arg(long)]
     prompt: Option<String>,
+    /// 指定后走 SDK 引擎路径，而不是 `--executor`。
+    #[arg(long, value_parser = ["codex", "claude", "dsh", "opencode"])]
+    engine: Option<String>,
+    #[arg(long)]
+    base_url: Option<String>,
+    #[arg(long)]
+    api_key: Option<String>,
+    #[arg(long)]
+    api_key_env: Option<String>,
+    #[arg(long, action = ArgAction::SetTrue)]
+    api_key_stdin: bool,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long, default_value = "responses")]
+    wire_api: String,
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+    #[arg(long)]
+    lock: Option<PathBuf>,
+    #[arg(long)]
+    pkg_dir: Option<PathBuf>,
+    /// 未安装时自动安装。可写 `--auto-install=false`。默认开启。
+    #[arg(
+        long,
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = true
+    )]
+    auto_install: bool,
+    #[arg(long, action = ArgAction::SetTrue)]
+    no_auto_install: bool,
+    #[arg(long)]
+    engine_bin: Option<PathBuf>,
+    #[arg(long)]
+    node_bin: Option<PathBuf>,
+    #[arg(long)]
+    workspace_root: Option<PathBuf>,
+    #[arg(long, default_value = "default")]
+    owner: String,
+    #[arg(long, default_value = "default")]
+    canvas_id: String,
+    #[arg(long)]
+    request_id: Option<String>,
+    #[arg(long)]
+    run_key: Option<String>,
+    #[arg(long, default_value = "worker")]
+    role: String,
+    #[arg(long)]
+    tool_scope: Vec<String>,
+    #[arg(long, action = ArgAction::SetTrue)]
+    wait: bool,
+    #[arg(long, action = ArgAction::SetTrue)]
+    no_wait: bool,
     #[arg(trailing_var_arg = true)]
     argv: Vec<String>,
 }
@@ -120,6 +176,12 @@ struct PkgCommand {
     action: PkgAction,
     #[command(flatten)]
     runtime: RuntimeArgs,
+    /// 未传时解析 `WOOHAA3_RUNTIME_NPM_LOCK_FILE` 或 `<state>/runtime-npm-lock.json`。
+    #[arg(long, global = true)]
+    lock: Option<PathBuf>,
+    /// 未传时使用 `<state>/packages`。
+    #[arg(long, global = true)]
+    pkg_dir: Option<PathBuf>,
 }
 #[derive(Subcommand)]
 enum ProviderAction {
@@ -186,8 +248,8 @@ struct AppState {
     kernel: Arc<RuntimeKernel>,
     providers: Arc<ProviderHost>,
     roots: Vec<PathBuf>,
-    herdr: Mutex<Option<woohaa3_herdr::EmbeddedHerdrDriver>>,
-    active: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    herdr: Arc<Mutex<Option<woohaa3_herdr::EmbeddedHerdrDriver>>>,
+    active: Arc<engine_turn::ActiveMap>,
     shutting_down: AtomicBool,
     shutdown: Notify,
 }
@@ -204,8 +266,8 @@ impl AppState {
             kernel: Arc::new(kernel),
             providers: Arc::new(ProviderHost::new(ds)),
             roots,
-            herdr: Mutex::new(None),
-            active: Mutex::new(HashMap::new()),
+            herdr: Arc::new(Mutex::new(None)),
+            active: Arc::new(Mutex::new(HashMap::new())),
             shutting_down: AtomicBool::new(false),
             shutdown: Notify::new(),
         }))
@@ -214,8 +276,9 @@ impl AppState {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        for (_, h) in self.active.lock().await.drain() {
-            h.abort()
+        for (_, turn) in self.active.lock().await.drain() {
+            turn.cancel.cancel();
+            turn.handle.abort();
         }
         self.providers.shutdown_all().await;
         self.shutdown.notify_waiters();
@@ -255,9 +318,13 @@ async fn route(s: Arc<AppState>, req: JsonRpcRequest) -> JsonRpcResponse {
             s.shutdown().await;
             Ok(json!({"ok":true}))
         }
-        "turn.run" => run_turn(s.clone(), q).await,
+        "turn.run" => {
+            engine_turn::run_turn(s.kernel.clone(), s.active.clone(), s.herdr.clone(), q).await
+        }
         "turn.events" => events(&s, &q),
-        "turn.cancel" => cancel_turn(&s, &q).await,
+        "turn.query" => engine_turn::query_turn(&s.kernel, &q),
+        "turn.cancel" => engine_turn::cancel_turn(&s.kernel, &s.active, &q).await,
+        "pkg.ensure" => engine_turn::pkg_ensure(&s.kernel, &q).await,
         "workspace.prepare" => workspace(&s, &q),
         "pkg.status" => pkg_status(&s, &q),
         "provider.list" => provider_list(&s).await,
@@ -275,123 +342,7 @@ async fn route(s: Arc<AppState>, req: JsonRpcRequest) -> JsonRpcResponse {
     }
 }
 async fn run_turn(s: Arc<AppState>, q: Value) -> Result<Value, (i32, String)> {
-    let session = q
-        .get("session_id")
-        .and_then(Value::as_str)
-        .unwrap_or("default")
-        .to_owned();
-    let turn = q
-        .get("turn_id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let ex = q
-        .get("executor")
-        .and_then(Value::as_str)
-        .unwrap_or("echo")
-        .to_owned();
-    let kind = if q.get("kind").and_then(Value::as_str) == Some("generation") {
-        TurnKind::Generation
-    } else {
-        TurnKind::Agent
-    };
-    s.kernel
-        .state_store()
-        .ok_or((-32603, "kernel is not opened".into()))?
-        .upsert_turn(
-            &turn,
-            &session,
-            kind,
-            TurnStatus::Queued,
-            &s.kernel.boot_id,
-            None,
-        )
-        .map_err(internal)?;
-    s.kernel
-        .append_event(
-            &session,
-            &turn,
-            "accepted",
-            json!({"executor":ex}).to_string(),
-        )
-        .map_err(internal)?;
-    let input = q
-        .get("input")
-        .cloned()
-        .or_else(|| q.get("prompt").cloned())
-        .unwrap_or(Value::Null);
-    let argv = q
-        .get("argv")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let k = s.kernel.clone();
-    let runtime = s.clone();
-    let ss = session.clone();
-    let tt = turn.clone();
-    let h = tokio::spawn(async move {
-        let out = if ex == "echo" {
-            Ok(json!({"output":input}))
-        } else if ex == "process" {
-            let mut c = if argv.is_empty() {
-                Command::new("true")
-            } else {
-                let mut c = Command::new(&argv[0]);
-                c.args(&argv[1..]);
-                c
-            };
-            match c.output().await {
-                Ok(o) => Ok(
-                    json!({"status":o.status.code(),"stdout":String::from_utf8_lossy(&o.stdout),"stderr":String::from_utf8_lossy(&o.stderr)}),
-                ),
-                Err(e) => Err(e.to_string()),
-            }
-        } else if ex == "herdr" {
-            let mut driver = runtime.herdr.lock().await;
-            if driver.is_none() {
-                *driver =
-                    woohaa3_herdr::EmbeddedHerdrDriver::new(runtime.kernel.state_dir.join("herdr"))
-                        .ok();
-            }
-            match driver.as_ref() {
-                Some(driver) => {
-                    let command = if argv.is_empty() {
-                        vec!["sh".to_owned(), "-lc".to_owned(), input.to_string()]
-                    } else {
-                        argv
-                    };
-                    let spec = woohaa3_herdr::SessionSpawnSpec {
-                        argv: command,
-                        cwd: runtime.kernel.state_dir.clone(),
-                        session_name: tt.clone(),
-                    };
-                    match driver.start_session(spec).await {
-                        Ok(handle) => Ok(json!({"session_id": handle.id})),
-                        Err(error) => Err(error.to_string()),
-                    }
-                }
-                None => Err("herdr-core executable is unavailable".to_owned()),
-            }
-        } else {
-            Err(format!("unsupported executor: {ex}"))
-        };
-        match out {
-            Ok(v) => {
-                let _ = k.append_event(&ss, &tt, "completed", v.to_string());
-            }
-            Err(e) => {
-                let _ = k.append_event(&ss, &tt, "failed", json!({"error":e}).to_string());
-            }
-        }
-        runtime.active.lock().await.remove(&tt);
-    });
-    s.active.lock().await.insert(turn.clone(), h);
-    Ok(json!({"turn_id":turn,"session_id":session,"status":"queued"}))
+    engine_turn::run_turn(s.kernel.clone(), s.active.clone(), s.herdr.clone(), q).await
 }
 fn events(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
     let ss = q
@@ -408,23 +359,6 @@ fn events(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
         .map_err(internal)?;
     Ok(json!({"events":e}))
 }
-async fn cancel_turn(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
-    let t = need(q, "turn_id")?;
-    let h = s.active.lock().await.remove(t);
-    let cancelled = h.is_some();
-    if let Some(h) = h {
-        h.abort();
-        let _ = s.kernel.append_event(
-            q.get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or("default"),
-            t,
-            "cancelled",
-            "{}",
-        );
-    }
-    Ok(json!({"turn_id":t,"cancelled":cancelled}))
-}
 fn workspace(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
     let spec: PrepareWorkspaceSpec =
         serde_json::from_value(q.clone()).map_err(|e| (-32602, e.to_string()))?;
@@ -432,39 +366,13 @@ fn workspace(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
     serde_json::to_value(m.prepare_run_workspace(spec).map_err(internal)?.manifest)
         .map_err(internal)
 }
-fn lock(s: &Path) -> Result<RuntimeNpmLock, String> {
-    let p = s.join("runtime-npm-lock.json");
-    if p.exists() {
-        return RuntimeNpmLock::from_path(p).map_err(|e| e.to_string());
-    }
-    Ok(RuntimeNpmLock {
-        schema_version: 1,
-        kind: Some("runtime".into()),
-        registry: RegistryConfig {
-            default: "https://registry.npmjs.org".into(),
-            mirrors: vec![],
-        },
-        node: NodeConfig {
-            version: "unknown".into(),
-        },
-        platforms: vec![],
-        engines: HashMap::new(),
-    })
-}
-fn manager(s: &Path) -> Result<PackageManager, String> {
-    PackageManager::new(
-        PackageStoreConfig {
-            data_dir: s.join("packages"),
-            npm_lock_path: Some(s.join("runtime-npm-lock.json")),
-        },
-        lock(s)?,
-    )
-    .map_err(|e| e.to_string())
+fn manager(state: &Path, lock: Option<&Path>, pkg_dir: Option<&Path>) -> Result<PackageManager, String> {
+    engine_turn::open_package_manager_lenient(state, lock, pkg_dir)
 }
 fn pkg_status(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
     let id = q.get("id").and_then(Value::as_str).unwrap_or_default();
     serde_json::to_value(
-        manager(&s.kernel.state_dir)
+        manager(&s.kernel.state_dir, None, None)
             .map_err(internal)?
             .status(id)
             .map_err(internal)?,
@@ -620,11 +528,12 @@ async fn daemon(d: DaemonCommand) -> Result<(), String> {
         .unwrap_or_else(|| a.state.join("runtime/daemon.sock"));
     match d.action {
         DaemonAction::Start(_) => {
+            // 先拿到 WriterLock，避免二次启动误删仍被存活 daemon 占用的 socket。
+            let s = AppState::open(&a)?;
             tokio::fs::create_dir_all(sock.parent().unwrap_or(Path::new(".")))
                 .await
                 .map_err(|e| e.to_string())?;
             let _ = tokio::fs::remove_file(&sock).await;
-            let s = AppState::open(&a)?;
             let ident = json!({"pid":std::process::id(),"boot_id":s.kernel.boot_id,"socket":sock,"state_dir":s.kernel.state_dir});
             tokio::fs::write(
                 a.state.join("runtime/identity.json"),
@@ -660,13 +569,262 @@ fn out(v: impl Serialize) -> Result<(), String> {
     println!("{}", serde_json::to_string(&v).map_err(|e| e.to_string())?);
     Ok(())
 }
+fn should_wait(run: &AgentRun) -> bool {
+    if run.no_wait {
+        return false;
+    }
+    if run.wait {
+        return true;
+    }
+    run.engine.is_some()
+}
+
+fn resolve_cli_api_key(run: &AgentRun) -> Result<Option<String>, String> {
+    if run.api_key_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|err| err.to_string())?;
+        return Ok(Some(line.trim().to_owned()));
+    }
+    if let Some(name) = run.api_key_env.as_deref().filter(|name| !name.is_empty()) {
+        let value = std::env::var(name).map_err(|_| format!("environment variable {name} is unset"))?;
+        return Ok(Some(value));
+    }
+    if let Some(key) = run.api_key.as_ref() {
+        return Ok(Some(key.clone()));
+    }
+    Ok(None)
+}
+
+fn agent_run_params(run: &AgentRun) -> Result<Value, String> {
+    if let Some(engine) = run.engine.as_deref() {
+        if EngineKind::from_wire(engine).is_none() {
+            return Err(format!(
+                "unknown engine `{engine}`, expected codex|claude|dsh|opencode"
+            ));
+        }
+        let base_url = run
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "--base-url is required when --engine is set".to_owned())?;
+        let model = run
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "--model is required when --engine is set".to_owned())?;
+        let prompt = run
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "--prompt is required when --engine is set".to_owned())?;
+        let api_key = resolve_cli_api_key(run)?
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| {
+                "--api-key, --api-key-env, or --api-key-stdin is required when --engine is set"
+                    .to_owned()
+            })?;
+        let wire_api: WireApi = run.wire_api.parse().map_err(|err: woohaa3_protocol::ParseWireApiError| err.to_string())?;
+        let mut workspace = serde_json::Map::new();
+        if let Some(root) = run.workspace_root.as_ref() {
+            workspace.insert("root".into(), json!(root));
+        }
+        workspace.insert("owner".into(), json!(run.owner));
+        workspace.insert("canvas_id".into(), json!(run.canvas_id));
+        if let Some(request_id) = run.request_id.as_ref().filter(|id| !id.is_empty()) {
+            workspace.insert("request_id".into(), json!(request_id));
+        }
+        if let Some(run_key) = run.run_key.as_ref().filter(|key| !key.is_empty()) {
+            workspace.insert("run_key".into(), json!(run_key));
+        }
+        workspace.insert("role".into(), json!(run.role));
+        if !run.tool_scope.is_empty() {
+            workspace.insert("tool_scope".into(), json!(run.tool_scope));
+        }
+        return Ok(json!({
+            "session_id": run.session,
+            "turn_id": run.turn,
+            "engine": engine,
+            "prompt": prompt,
+            "endpoint": {
+                "base_url": base_url,
+                "api_key": api_key,
+                "model": model,
+                "wire_api": wire_api.as_str(),
+                "reasoning_effort": run.reasoning_effort,
+            },
+            "install": {
+                "auto_install": run.auto_install && !run.no_auto_install,
+                "lock_path": run.lock,
+                "pkg_dir": run.pkg_dir,
+                "engine_bin": run.engine_bin,
+                "node_bin": run.node_bin,
+            },
+            "workspace": workspace,
+        }));
+    }
+    Ok(json!({
+        "session_id": run.session,
+        "turn_id": run.turn,
+        "executor": run.executor,
+        "prompt": run.prompt,
+        "argv": run.argv,
+    }))
+}
+
+async fn daemon_alive(sock: &Path) -> bool {
+    if !sock.exists() {
+        return false;
+    }
+    let ping = JsonRpcRequest::new("ping", "runtime.ping");
+    match tokio::time::timeout(Duration::from_millis(750), socket_rpc(sock, ping)).await {
+        Ok(Ok(value)) => value
+            .get("result")
+            .and_then(|result| result.get("ok"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+async fn rpc_result(sock: &Path, method: &str, params: Value) -> Result<Value, String> {
+    let response = socket_rpc(
+        sock,
+        JsonRpcRequest::new(method, method).with_params(params),
+    )
+    .await?;
+    if let Some(error) = response.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("json-rpc error");
+        return Err(message.to_owned());
+    }
+    Ok(response.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn poll_remote_turn(sock: &Path, turn_id: &str) -> Result<Value, String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let queried = rpc_result(sock, "turn.query", json!({"turn_id": turn_id})).await?;
+        if engine_turn::status_is_terminal(&queried) {
+            return Ok(queried);
+        }
+        if std::time::Instant::now() >= deadline {
+            if queried.is_null() {
+                return Ok(queried);
+            }
+            return Err(format!("timed out waiting for turn {turn_id}"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn poll_local_turn(state: &AppState, turn_id: &str) -> Result<Value, String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let queried = engine_turn::query_turn(&state.kernel, &json!({"turn_id": turn_id}))
+            .map_err(|(_, err)| err)?;
+        if engine_turn::status_is_terminal(&queried) {
+            return Ok(queried);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for turn {turn_id}"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn direct_agent(a: AgentCommand) -> Result<(), String> {
-    let s = AppState::open(&a.runtime)?;
-    match a.action{AgentAction::Run(r)=>out(run_turn(s,json!({"session_id":r.session,"turn_id":r.turn,"executor":r.executor,"prompt":r.prompt,"argv":r.argv})).await.map_err(|(_,e)|e)?)?,AgentAction::Events{session,turn,since}=>out(events(&s,&json!({"session_id":session,"turn_id":turn,"since":since})).map_err(|(_,e)|e)?)?,AgentAction::Ls=>out(Vec::<Value>::new())?}
-    Ok(())
+    let sock = a.runtime.state.join("runtime/daemon.sock");
+    let alive = daemon_alive(&sock).await;
+    match a.action {
+        AgentAction::Run(run) => {
+            let wait = should_wait(&run);
+            let params = agent_run_params(&run)?;
+            if alive {
+                let accepted = rpc_result(&sock, "turn.run", params).await?;
+                if !wait {
+                    return out(accepted);
+                }
+                let turn_id = accepted
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let session_id = accepted
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_owned();
+                let queried = poll_remote_turn(&sock, &turn_id).await?;
+                let events = rpc_result(
+                    &sock,
+                    "turn.events",
+                    json!({"session_id": session_id, "turn_id": turn_id}),
+                )
+                .await?;
+                return out(json!({
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                    "status": queried.get("status").cloned().unwrap_or(Value::Null),
+                    "turn": queried,
+                    "events": events.get("events").cloned().unwrap_or(json!([])),
+                }));
+            }
+            let state = AppState::open(&a.runtime)?;
+            let accepted = run_turn(state.clone(), params).await.map_err(|(_, err)| err)?;
+            if !wait {
+                return out(accepted);
+            }
+            let turn_id = accepted
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let session_id = accepted
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .to_owned();
+            let queried = poll_local_turn(&state, &turn_id).await?;
+            let events = events(
+                &state,
+                &json!({"session_id": session_id, "turn_id": turn_id}),
+            )
+            .map_err(|(_, err)| err)?;
+            out(json!({
+                "turn_id": turn_id,
+                "session_id": session_id,
+                "status": queried.get("status").cloned().unwrap_or(Value::Null),
+                "turn": queried,
+                "events": events.get("events").cloned().unwrap_or(json!([])),
+            }))
+        }
+        AgentAction::Events { session, turn, since } => {
+            let params = json!({"session_id": session, "turn_id": turn, "since": since});
+            if alive {
+                out(rpc_result(&sock, "turn.events", params).await?)
+            } else {
+                let state = AppState::open(&a.runtime)?;
+                out(events(&state, &params).map_err(|(_, err)| err)?)
+            }
+        }
+        AgentAction::Ls => {
+            if !alive {
+                let _ = AppState::open(&a.runtime)?;
+            }
+            out(Vec::<Value>::new())
+        }
+    }
 }
 async fn direct_pkg(a: PkgCommand) -> Result<(), String> {
-    let m = manager(&a.runtime.state)?;
+    let m = manager(&a.runtime.state, a.lock.as_deref(), a.pkg_dir.as_deref())?;
     match a.action {
         PkgAction::Status { id } => out(m.status(&id).map_err(|e| e.to_string())?)?,
         PkgAction::List => out(m.list_engines())?,
@@ -750,7 +908,10 @@ async fn direct_media(a: MediaCommand) -> Result<(), String> {
     Ok(())
 }
 async fn direct_canvas(a: CanvasCommand) -> Result<(), String> {
-    let manifest_path = std::env::var_os("WOOHAA3_CANVAS_MANIFEST").map(PathBuf::from);
+    let manifest_path = std::env::var_os("WOOHAA3_MANIFEST")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("WOOHAA3_CANVAS_MANIFEST"))
+        .map(PathBuf::from);
     let manifest = manifest_path.as_ref().map(|path| {
         std::fs::read(path)
             .map_err(|e| e.to_string())
