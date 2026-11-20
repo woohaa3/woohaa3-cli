@@ -118,12 +118,22 @@ impl CanvasWorkspaceManager {
             )
             .as_bytes(),
         )?;
+        fsx::write_atomic(
+            &layout.canvas_cmd_wrapper_path(),
+            templates::render_canvas_cmd_wrapper(
+                &layout,
+                &render_manifest,
+                spec.cli_bin.as_deref(),
+            )
+            .as_bytes(),
+        )?;
 
         Ok(PreparedWorkspace {
             manifest_path,
             agents_md_path: layout.agents_md(),
             canvas_md_path: layout.canvas_md_path(),
             canvas_bin_path: layout.canvas_bin_path(),
+            canvas_cmd_wrapper_path: layout.canvas_cmd_wrapper_path(),
             run_dir: layout.run_dir(&spec.run_key),
             drafts_dir: layout.run_drafts_dir(&spec.run_key),
             media_staging_dir: layout.run_media_staging_dir(&spec.run_key),
@@ -426,6 +436,8 @@ pub struct PreparedWorkspace {
     pub canvas_md_path: PathBuf,
     /// `.woohaa3/bin/woohaa3-canvas`。
     pub canvas_bin_path: PathBuf,
+    /// `.woohaa3/bin/woohaa3-canvas.cmd`（Windows batch wrapper）。
+    pub canvas_cmd_wrapper_path: PathBuf,
     /// `runs/<run_key>/`。
     pub run_dir: PathBuf,
     /// `runs/<run_key>/drafts/`。
@@ -533,6 +545,7 @@ mod tests {
         assert!(first.agents_md_path.is_file());
         assert!(first.canvas_md_path.is_file());
         assert!(first.canvas_bin_path.is_file());
+        assert!(first.canvas_cmd_wrapper_path.is_file());
 
         let second = manager.prepare_run_workspace(spec()).unwrap();
         assert!(second.reused_manifest);

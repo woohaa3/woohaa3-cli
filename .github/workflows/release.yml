@@ -1,0 +1,418 @@
+# Four-platform build, test and release pipeline for woohaa3-cli.
+#
+#   ci       – PR / branch validation: workspace tests + manifest tooling
+#   build    – v* tags and manual runs: one archive per platform
+#   manifest – collects every archive, writes manifest.json + SHA256SUMS.txt
+#
+# herdr-core (vendor/herdr-core) compiles libghostty-vt from the pinned
+# vendor/ghostty submodule through crates/ghostty-vt/build.rs, which requires
+# Zig 0.16. Every job that compiles the workspace therefore needs Rust, Zig and
+# both submodules initialized.
+name: release
+
+on:
+  push:
+    # Every branch runs the ci job; only v* tags run build + manifest.
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version recorded in manifest.json (defaults to the tag, else Cargo.toml)"
+        required: false
+        type: string
+      test_mode:
+        description: "cargo test --workspace mode"
+        required: false
+        default: fast
+        type: choice
+        options: [fast, full]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: stable
+  ZIG_VERSION: 0.16.0
+  # fast: debug workspace tests (PRs and branch pushes).
+  # full: release-mode workspace tests (the release gate) or a manual choice.
+  TEST_MODE: ${{ github.event.inputs.test_mode || (github.ref_type == 'tag' && 'full' || 'fast') }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # PR / branch validation.
+  # ---------------------------------------------------------------------------
+  ci:
+    name: ci (tests + manifest tooling)
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'push' && github.ref_type == 'branch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Ensure submodules (vendor/herdr-core + vendor/ghostty)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # vendor/herdr-core is vendored as a submodule; vendor/ghostty is its
+          # own nested submodule and is what ghostty-vt's build.rs compiles.
+          git submodule sync --recursive
+          git submodule update --init --recursive --depth 1
+          if [ ! -d vendor/herdr-core/crates/ghostty-vt ]; then
+            echo "::error::vendor/herdr-core is missing: register it as a submodule or run 'git submodule update --init vendor/herdr-core'"
+            exit 1
+          fi
+          if [ ! -f vendor/herdr-core/vendor/ghostty/build.zig ]; then
+            git -C vendor/herdr-core submodule update --init --recursive --depth 1 vendor/ghostty
+          fi
+          if [ ! -f vendor/herdr-core/vendor/ghostty/build.zig ]; then
+            echo "::error::vendor/ghostty is missing: run 'git -C vendor/herdr-core submodule update --init vendor/ghostty'"
+            exit 1
+          fi
+          echo "herdr-core: $(git -C vendor/herdr-core rev-parse --short HEAD 2>/dev/null || echo vendored)"
+          echo "ghostty:    $(git -C vendor/herdr-core/vendor/ghostty rev-parse --short HEAD 2>/dev/null || echo vendored)"
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Verify Zig version
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(zig version)"
+          echo "zig version: $got"
+          case "$got" in
+            ${ZIG_VERSION}*) ;;
+            *)
+              echo "::error::expected Zig ${ZIG_VERSION}, got $got"
+              exit 1
+              ;;
+          esac
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-x86_64-unknown-linux-gnu
+
+      - name: Test workspace (${{ env.TEST_MODE }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${TEST_MODE}" in
+            fast)
+              echo "cargo test --workspace (debug)"
+              cargo test --workspace --locked
+              ;;
+            full)
+              echo "cargo test --workspace (release)"
+              cargo test --workspace --locked --release
+              ;;
+            *)
+              echo "::error::unknown TEST_MODE=${TEST_MODE}"
+              exit 1
+              ;;
+          esac
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Manifest tooling self-test
+        shell: bash
+        run: node --test scripts/generate-manifest.test.mjs
+
+  # ---------------------------------------------------------------------------
+  # One archive per platform. Only v* tags and manual runs.
+  # ---------------------------------------------------------------------------
+  build:
+    name: build (${{ matrix.platform }})
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && github.ref_type == 'tag')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bin: woohaa3-cli
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: woohaa3-cli
+          - platform: darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            bin: woohaa3-cli
+          - platform: win32-x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            bin: woohaa3-cli.exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Ensure submodules (vendor/herdr-core + vendor/ghostty)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # vendor/herdr-core is vendored as a submodule; vendor/ghostty is its
+          # own nested submodule and is what ghostty-vt's build.rs compiles.
+          git submodule sync --recursive
+          git submodule update --init --recursive --depth 1
+          if [ ! -d vendor/herdr-core/crates/ghostty-vt ]; then
+            echo "::error::vendor/herdr-core is missing: register it as a submodule or run 'git submodule update --init vendor/herdr-core'"
+            exit 1
+          fi
+          if [ ! -f vendor/herdr-core/vendor/ghostty/build.zig ]; then
+            git -C vendor/herdr-core submodule update --init --recursive --depth 1 vendor/ghostty
+          fi
+          if [ ! -f vendor/herdr-core/vendor/ghostty/build.zig ]; then
+            echo "::error::vendor/ghostty is missing: run 'git -C vendor/herdr-core submodule update --init vendor/ghostty'"
+            exit 1
+          fi
+          echo "herdr-core: $(git -C vendor/herdr-core rev-parse --short HEAD 2>/dev/null || echo vendored)"
+          echo "ghostty:    $(git -C vendor/herdr-core/vendor/ghostty rev-parse --short HEAD 2>/dev/null || echo vendored)"
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Verify Zig version
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(zig version)"
+          echo "zig version: $got"
+          case "$got" in
+            ${ZIG_VERSION}*) ;;
+            *)
+              echo "::error::expected Zig ${ZIG_VERSION}, got $got"
+              exit 1
+              ;;
+          esac
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-release
+
+      - name: Tag matches the workspace version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$want" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match workspace version ${want}"
+            exit 1
+          fi
+
+      - name: Test workspace (${{ env.TEST_MODE }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${TEST_MODE}" in
+            fast)
+              echo "cargo test --workspace (debug)"
+              cargo test --workspace --locked
+              ;;
+            full)
+              echo "cargo test --workspace (release)"
+              cargo test --workspace --locked --release
+              ;;
+            *)
+              echo "::error::unknown TEST_MODE=${TEST_MODE}"
+              exit 1
+              ;;
+          esac
+
+      - name: Build woohaa3-cli (${{ matrix.target }})
+        shell: bash
+        run: cargo build --release --locked -p woohaa3-cli --target ${{ matrix.target }}
+
+      - name: Package archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          if [ ! -f "$bin" ]; then
+            echo "::error::missing build output $bin"
+            exit 1
+          fi
+          rm -rf dist stage
+          mkdir -p dist stage
+          cp "$bin" "stage/${{ matrix.bin }}"
+          chmod +x "stage/${{ matrix.bin }}"
+          # Ship redistribution notices when the repo carries them.
+          extras=()
+          for f in LICENSE NOTICE README.md; do
+            if [ -f "$f" ]; then
+              cp "$f" stage/
+              extras+=("$f")
+            fi
+          done
+          ./stage/${{ matrix.bin }} --version || echo "::warning::${{ matrix.bin }} --version exited $? (not fatal)"
+          out="dist/woohaa3-cli-${{ matrix.platform }}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$out" -C stage "${{ matrix.bin }}" "${extras[@]}"
+          tar -tzf "$out" > /dev/null
+          ls -l "$out"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          if (-not (Test-Path $bin)) { throw "missing build output $bin" }
+          Remove-Item -Recurse -Force dist, stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force stage, dist | Out-Null
+          Copy-Item $bin stage/
+          # Ship redistribution notices when the repo carries them.
+          $files = @("${{ matrix.bin }}")
+          foreach ($f in "LICENSE", "NOTICE", "README.md") {
+            if (Test-Path $f) { Copy-Item $f stage/; $files += $f }
+          }
+          & "stage/${{ matrix.bin }}" --version
+          if ($LASTEXITCODE -ne 0) { Write-Warning "${{ matrix.bin }} --version exited $LASTEXITCODE (not fatal)" }
+          $out = "dist/woohaa3-cli-${{ matrix.platform }}.zip"
+          tar -a -cf $out -C stage $files
+          if ($LASTEXITCODE -ne 0) { throw "zip failed" }
+          tar -tf $out | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "archive is unreadable" }
+          Get-Item $out | Format-List Name, Length
+
+      - name: Upload ${{ matrix.platform }} archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: woohaa3-cli-${{ matrix.platform }}
+          path: dist/woohaa3-cli-${{ matrix.platform }}.*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Collect the four archives, publish the checksum manifest.
+  # ---------------------------------------------------------------------------
+  manifest:
+    name: manifest (manifest.json + SHA256SUMS.txt)
+    needs: build
+    if: >-
+      !cancelled() && needs.build.result == 'success'
+      && (github.event_name == 'workflow_dispatch'
+          || (github.event_name == 'push' && github.ref_type == 'tag'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION}" ]; then
+            version="${INPUT_VERSION}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          fi
+          if [ -z "${version}" ]; then
+            echo "::error::could not resolve a release version"
+            exit 1
+          fi
+          echo "value=${version}" >> "$GITHUB_OUTPUT"
+          echo "release version: ${version}"
+
+      - name: Generate manifest.json + SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/generate-manifest.mjs \
+            --dir dist \
+            --version "${{ steps.version.outputs.value }}" \
+            --out dist/manifest.json \
+            --sums dist/SHA256SUMS.txt
+
+      - name: Verify manifest against the downloaded archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/generate-manifest.mjs \
+            --verify dist/manifest.json \
+            --dir dist \
+            --sums dist/SHA256SUMS.txt
+
+      - name: Release contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l dist
+          cat dist/manifest.json
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload release manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: woohaa3-cli-release-manifest
+          path: |
+            dist/manifest.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30

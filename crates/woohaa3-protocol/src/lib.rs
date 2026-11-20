@@ -21,9 +21,12 @@ pub mod jsonrpc;
 pub mod provider;
 
 pub use execution::{
-    EngineEndpointConfig, EngineInstallOptions, EngineKind, EventEnvelope, EventEnvelopeV2,
-    McpEndpointConfig, NormalizedTurnEvent, ParseEngineKindError, ParseWireApiError, TurnKind,
-    TurnStatus, WireApi, WorkspaceRunSpec,
+    DAEMON_IDENTITY_SCHEMA_VERSION, DaemonIdentityV2, EngineEndpointConfig, EngineInstallOptions,
+    EngineKind, EventEnvelope, EventEnvelopeV2, HostBridgeAuth, McpEndpointConfig,
+    NormalizedTurnEvent, ParseEngineKindError, ParseWireApiError, ProcEnsureParams,
+    ProcQueryResult, ProcRecordView, TurnAdoptParams, TurnAdoptResult, TurnDrainParams,
+    TurnDrainResult, TurnKind, TurnListParams, TurnListResult, TurnStatus, TurnSummary, WireApi,
+    WorkspaceRunSpec,
 };
 pub use jsonrpc::{
     decode_jsonl_line, decode_message, encode_jsonl_line, JsonRpcError, JsonRpcMessage,
@@ -79,6 +82,14 @@ mod tests {
         let _ = WireApi::Responses;
         let _ = NormalizedTurnEvent::Cancelled { reason: None };
         let _ = RpcErrorCode::PARSE_ERROR;
+        let _ = RpcErrorCode::UNAUTHORIZED;
+        let _ = RpcErrorCode::WORKSPACE_MISMATCH;
+        let _ = RpcErrorCode::WORKSPACE_UNAVAILABLE;
+        let _ = TurnDrainParams::default();
+        let _ = TurnListParams::default();
+        let _ = TurnListResult::default();
+        let _ = HostBridgeAuth::new("t", "ws", None);
+        assert_eq!(DAEMON_IDENTITY_SCHEMA_VERSION, 2);
         assert_eq!(JSONRPC_VERSION, "2.0");
         assert_eq!(PROVIDER_PROTOCOL_V1, "woohaa3-provider-v1");
     }

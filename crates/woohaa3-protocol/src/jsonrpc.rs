@@ -92,6 +92,17 @@ pub struct JsonRpcRequest {
     /// 可选的结构化参数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
+    /// 可选的传输层认证令牌（daemon socket 模式下必填）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// 可选的工作区逻辑键（daemon socket 模式下必填）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "workspaceKey",
+        alias = "workspace_key"
+    )]
+    pub workspace_key: Option<String>,
 }
 
 impl JsonRpcRequest {
@@ -102,6 +113,8 @@ impl JsonRpcRequest {
             id: id.into(),
             method: method.into(),
             params: None,
+            token: None,
+            workspace_key: None,
         }
     }
 
@@ -109,6 +122,18 @@ impl JsonRpcRequest {
     #[must_use]
     pub fn with_params(mut self, params: Value) -> Self {
         self.params = Some(params);
+        self
+    }
+
+    /// 附加 daemon 认证令牌与 `workspaceKey`（builder 风格）。
+    #[must_use]
+    pub fn with_auth(
+        mut self,
+        token: impl Into<String>,
+        workspace_key: impl Into<String>,
+    ) -> Self {
+        self.token = Some(token.into());
+        self.workspace_key = Some(workspace_key.into());
         self
     }
 
@@ -279,12 +304,27 @@ impl JsonRpcError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(RpcErrorCode::INTERNAL_ERROR, message)
     }
+
+    /// `-32001` Unauthorized（token 缺失或不匹配）。
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::UNAUTHORIZED, message)
+    }
+
+    /// `-32002` Workspace mismatch（workspaceKey 不匹配）。
+    pub fn workspace_mismatch(message: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::WORKSPACE_MISMATCH, message)
+    }
+
+    /// `-32003` Workspace unavailable（非桌面宿主或未配置 workspace 根目录）。
+    pub fn workspace_unavailable(message: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::WORKSPACE_UNAVAILABLE, message)
+    }
 }
 
 /// JSON-RPC 错误码。
 ///
 /// 采用透明 newtype 包装，未知/自定义错误码也能无损往返（前向兼容），
-/// 同时通过关联常量提供规范的标准错误码。
+/// 同时通过关联常量提供规范的标准错误码与运行时认证/工作区错误码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RpcErrorCode(pub i32);
@@ -300,6 +340,12 @@ impl RpcErrorCode {
     pub const INVALID_PARAMS: Self = Self(-32602);
     /// `-32603`：内部错误。
     pub const INTERNAL_ERROR: Self = Self(-32603);
+    /// `-32001`：认证失败（token 缺失或校验未通过）。
+    pub const UNAUTHORIZED: Self = Self(-32001);
+    /// `-32002`：工作区不匹配（workspaceKey 与当前 daemon 实例不一致）。
+    pub const WORKSPACE_MISMATCH: Self = Self(-32002);
+    /// `-32003`：工作区能力不可用（例如非桌面宿主未启用 canvas workspace）。
+    pub const WORKSPACE_UNAVAILABLE: Self = Self(-32003);
     /// 服务器自定义错误码区间下界（含）。
     pub const SERVER_ERROR_MIN: i32 = -32099;
     /// 服务器自定义错误码区间上界（含）。
@@ -320,7 +366,7 @@ impl RpcErrorCode {
         matches!(self.0, -32700 | -32600 | -32601 | -32602 | -32603) || self.is_server_error()
     }
 
-    /// 标准错误码的规范描述；自定义错误码返回 `None`。
+    /// 标准错误码及内置运行时错误码的规范描述；未知自定义错误码返回 `None`。
     pub const fn standard_message(self) -> Option<&'static str> {
         match self.0 {
             -32700 => Some("Parse error"),
@@ -328,6 +374,9 @@ impl RpcErrorCode {
             -32601 => Some("Method not found"),
             -32602 => Some("Invalid params"),
             -32603 => Some("Internal error"),
+            -32001 => Some("Unauthorized"),
+            -32002 => Some("Workspace mismatch"),
+            -32003 => Some("Workspace unavailable"),
             _ => None,
         }
     }
@@ -540,5 +589,36 @@ mod tests {
         let decoded: JsonRpcError =
             serde_json::from_str(&serde_json::to_string(&error).unwrap()).unwrap();
         assert_eq!(decoded.data, Some(json!({"hint": "retry"})));
+    }
+
+    #[test]
+    fn auth_and_workspace_error_codes_round_trip() {
+        for (code, expected_msg) in [
+            (RpcErrorCode::UNAUTHORIZED, "Unauthorized"),
+            (RpcErrorCode::WORKSPACE_MISMATCH, "Workspace mismatch"),
+            (RpcErrorCode::WORKSPACE_UNAVAILABLE, "Workspace unavailable"),
+        ] {
+            assert!(code.is_server_error());
+            assert!(code.is_standard());
+            assert_eq!(code.standard_message(), Some(expected_msg));
+            let err = JsonRpcError::from_code(code);
+            assert_eq!(err.code, code);
+            assert_eq!(err.message, expected_msg);
+            let encoded = serde_json::to_value(code).unwrap();
+            assert_eq!(serde_json::from_value::<RpcErrorCode>(encoded).unwrap(), code);
+        }
+
+        assert_eq!(
+            JsonRpcError::unauthorized("bad token").code,
+            RpcErrorCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            JsonRpcError::workspace_mismatch("wrong ws").code,
+            RpcErrorCode::WORKSPACE_MISMATCH
+        );
+        assert_eq!(
+            JsonRpcError::workspace_unavailable("desktop only").code,
+            RpcErrorCode::WORKSPACE_UNAVAILABLE
+        );
     }
 }

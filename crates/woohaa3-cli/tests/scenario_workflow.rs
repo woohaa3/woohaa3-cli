@@ -423,6 +423,19 @@ fn sha256_matches_reference_vectors() {
 // ---------------------------------------------------------------------------
 
 fn socket_call(socket: &Path, method: &str, params: Option<Value>, id: u64) -> Value {
+    let ident_path = socket
+        .parent()
+        .expect("socket parent")
+        .join("identity.json");
+    let ident: Value = serde_json::from_slice(&fs::read(&ident_path).unwrap_or_else(|e| {
+        panic!("failed to read {}: {e}", ident_path.display())
+    }))
+    .expect("parse identity.json");
+    let token = ident["token"].as_str().expect("identity.token");
+    let workspace_key = ident["workspaceKey"]
+        .as_str()
+        .expect("identity.workspaceKey");
+
     let mut stream = UnixStream::connect(socket).unwrap_or_else(|error| {
         panic!(
             "failed to connect to daemon socket {}: {error}",
@@ -436,7 +449,13 @@ fn socket_call(socket: &Path, method: &str, params: Option<Value>, id: u64) -> V
         .set_write_timeout(Some(TIMEOUT))
         .expect("set write timeout");
 
-    let mut request = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    let mut request = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "token": token,
+        "workspaceKey": workspace_key,
+    });
     if let Some(params) = params {
         request
             .as_object_mut()
@@ -580,7 +599,7 @@ impl Daemon {
             if output.status.success() {
                 match single_json_stdout(&output) {
                     Ok(value) => {
-                        let boot = value["identity"]["boot_id"].as_str().unwrap_or_default();
+                        let boot = value["identity"]["bootId"].as_str().unwrap_or_default();
                         let healthy = value["identity"]["pid"] == json!(self.pid())
                             && value["response"]["result"]["ok"] == json!(true)
                             && !boot.is_empty()
@@ -1216,17 +1235,17 @@ fn single_directory_multi_step_workflow_survives_restart_and_clean_shutdown() {
     let mut daemon = Daemon::start(project_root, &state, &examples);
     let health = daemon.wait_healthy();
     let first_pid = daemon.pid();
-    let first_boot = health["identity"]["boot_id"]
+    let first_boot = health["identity"]["bootId"]
         .as_str()
-        .expect("boot_id")
+        .expect("bootId")
         .to_owned();
     assert_eq!(health["identity"]["pid"], json!(first_pid));
     assert_eq!(health["response"]["result"]["ok"], json!(true));
     assert_eq!(health["response"]["result"]["boot_id"], json!(first_boot));
     assert_same_path(
-        &health["identity"]["state_dir"],
+        &health["identity"]["stateDir"],
         &state,
-        "daemon status identity.state_dir",
+        "daemon status identity.stateDir",
     );
 
     let ping = daemon.result("runtime.ping", None);
@@ -1622,17 +1641,17 @@ fn single_directory_multi_step_workflow_survives_restart_and_clean_shutdown() {
         "the old daemon socket must stop accepting connections"
     );
     assert!(
-        !state.join("runtime/writer.lock").exists(),
-        "`writer.lock` must be released when the daemon exits"
+        state.join("runtime/writer.lock").exists(),
+        "`writer.lock` file remains on disk (no unlink race) while flock is released"
     );
 
     // Fresh daemon, same state directory => new boot_id, new PID.
     let mut daemon = Daemon::start(project_root, &state, &examples);
     let health = daemon.wait_healthy();
     let second_pid = daemon.pid();
-    let second_boot = health["identity"]["boot_id"]
+    let second_boot = health["identity"]["bootId"]
         .as_str()
-        .expect("boot_id")
+        .expect("bootId")
         .to_owned();
     assert_ne!(second_pid, first_pid, "the restarted daemon must be a new process");
     assert_ne!(
@@ -1641,9 +1660,9 @@ fn single_directory_multi_step_workflow_survives_restart_and_clean_shutdown() {
     );
     assert_eq!(health["identity"]["pid"], json!(second_pid));
     assert_same_path(
-        &health["identity"]["state_dir"],
+        &health["identity"]["stateDir"],
         &state,
-        "restarted daemon status state_dir",
+        "restarted daemon status stateDir",
     );
 
     // identity.json was rewritten for the new boot.
@@ -1651,7 +1670,7 @@ fn single_directory_multi_step_workflow_survives_restart_and_clean_shutdown() {
         serde_json::from_slice(&fs::read(state.join("runtime/identity.json")).expect("identity"))
             .expect("identity json");
     assert_eq!(identity["pid"], json!(second_pid));
-    assert_eq!(identity["boot_id"], json!(second_boot));
+    assert_eq!(identity["bootId"], json!(second_boot));
 
     let ping = daemon.result("runtime.ping", None);
     assert_eq!(ping["boot_id"], json!(second_boot));
@@ -1869,8 +1888,8 @@ fn single_directory_multi_step_workflow_survives_restart_and_clean_shutdown() {
         "the daemon socket must stop accepting connections after the final stop"
     );
     assert!(
-        !state.join("runtime/writer.lock").exists(),
-        "`writer.lock` must be released (and removed) on clean shutdown"
+        state.join("runtime/writer.lock").exists(),
+        "`writer.lock` stays on disk to prevent flock unlink races; lock itself is released"
     );
     assert_no_orphans(&state_arg);
     let leaked_plugins = orphaned_plugin_pids(&plugin_entry);
@@ -1889,10 +1908,9 @@ fn single_directory_multi_step_workflow_survives_restart_and_clean_shutdown() {
         "kernel state_dir",
     );
     drop(kernel);
-    assert!(
-        !state.join("runtime/writer.lock").exists(),
-        "the verification kernel must release `writer.lock` on drop"
-    );
+    let kernel2 = RuntimeKernel::open(&state, "post-scenario-verification-2")
+        .expect("the verification kernel must release flock on drop");
+    drop(kernel2);
 
     // Final durability check after the whole lifecycle: ledger + artifacts.
     let store = StateStore::open(&state).expect("final state store");

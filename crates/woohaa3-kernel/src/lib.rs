@@ -1,14 +1,18 @@
 //! Single-writer runtime state, durable rollout events, and restart recovery.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use woohaa3_protocol::{EventEnvelope, EventEnvelopeV2, ProviderArtifactRef, TurnKind, TurnStatus};
@@ -40,12 +44,162 @@ pub enum KernelError {
 
 pub type Result<T> = std::result::Result<T, KernelError>;
 
-fn now_ms() -> u64 {
+/// Current wall-clock timestamp in Unix milliseconds.
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
+
+fn create_runtime_dir(state_dir: &Path) -> io::Result<PathBuf> {
+    let runtime_dir = state_dir.join("runtime");
+    #[cfg(unix)]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&runtime_dir)?;
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&runtime_dir)?;
+    }
+    Ok(runtime_dir)
+}
+
+#[cfg(unix)]
+fn lock_file_exclusive(file: &File, path: &Path) -> Result<()> {
+    loop {
+        // SAFETY: the descriptor belongs to `file`, which remains open until Drop.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        let code = error.raw_os_error();
+        if code == Some(libc::EINTR) {
+            continue;
+        }
+        if code == Some(libc::EWOULDBLOCK) || code == Some(libc::EAGAIN) {
+            return Err(KernelError::WriterBusy(path.to_path_buf()));
+        }
+        return Err(KernelError::Io(error));
+    }
+}
+
+#[cfg(unix)]
+fn unlock_file(file: &File) {
+    // SAFETY: descriptor belongs to this lock file and Drop runs at most once.
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    }
+}
+
+#[cfg(windows)]
+mod win_lock {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    use crate::{KernelError, Result};
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LockFileEx(
+            h_file: *mut c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+
+        fn UnlockFileEx(
+            h_file: *mut c_void,
+            dw_reserved: u32,
+            n_number_of_bytes_to_unlock_low: u32,
+            n_number_of_bytes_to_unlock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    pub(crate) fn lock_file_exclusive(file: &File, path: &Path) -> Result<()> {
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        // SAFETY: handle belongs to `file` and `overlapped` is valid for the duration of the call.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(ERROR_LOCK_VIOLATION) | Some(ERROR_SHARING_VIOLATION)
+        ) {
+            return Err(KernelError::WriterBusy(path.to_path_buf()));
+        }
+        Err(KernelError::Io(error))
+    }
+
+    pub(crate) fn unlock_file(file: &File) {
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        // SAFETY: handle belongs to `file` and `overlapped` matches the locked byte range.
+        unsafe {
+            UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped);
+        }
+    }
+}
+
+#[cfg(windows)]
+use win_lock::{lock_file_exclusive, unlock_file};
+
+#[cfg(not(any(unix, windows)))]
+fn lock_file_exclusive(_file: &File, _path: &Path) -> Result<()> {
+    Err(KernelError::Io(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "WriterLock is only supported on Unix and Windows",
+    )))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unlock_file(_file: &File) {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriterLockMetadata {
@@ -69,33 +223,18 @@ impl WriterLock {
         workspace_key: impl Into<String>,
         boot_id: impl Into<String>,
     ) -> Result<Self> {
-        let runtime_dir = state_dir.as_ref().join("runtime");
-        fs::create_dir_all(&runtime_dir)?;
+        let runtime_dir = create_runtime_dir(state_dir.as_ref())?;
         let path = runtime_dir.join("writer.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        loop {
-            // SAFETY: the descriptor belongs to `file`, which remains open until Drop.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                break;
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            // Linux defines EWOULDBLOCK and EAGAIN to the same value.
-            if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Err(KernelError::WriterBusy(path));
-            }
-            return Err(KernelError::Io(error));
-        }
+        let mut open_options = OpenOptions::new();
+        open_options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        open_options.mode(0o600);
+        let file = open_options.open(&path)?;
+        lock_file_exclusive(&file, &path)?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         let metadata = WriterLockMetadata {
-            // SAFETY: getpid has no preconditions.
-            pid: unsafe { libc::getpid() as u32 },
+            pid: std::process::id(),
             boot_id: boot_id.into(),
             workspace_key: workspace_key.into(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -133,11 +272,9 @@ impl WriterLock {
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
-        // SAFETY: descriptor belongs to this lock file and Drop runs at most once.
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-        let _ = fs::remove_file(&self.path);
+        // Release the OS lock and let the file handle close without unlinking `self.path`,
+        // avoiding the flock + unlink inode race across concurrent daemon startups.
+        unlock_file(&self.file);
     }
 }
 
@@ -235,7 +372,7 @@ impl StateStore {
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self> {
         let state_dir = state_dir.as_ref().to_path_buf();
         fs::create_dir_all(&state_dir)?;
-        fs::create_dir_all(state_dir.join("runtime"))?;
+        create_runtime_dir(&state_dir)?;
         fs::create_dir_all(state_dir.join("rollouts"))?;
         let conn = Connection::open(state_dir.join("state.sqlite"))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -247,6 +384,8 @@ impl StateStore {
                  status TEXT NOT NULL, boot_id TEXT NOT NULL, last_cursor INTEGER NOT NULL DEFAULT 0,
                  prepared_hash TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_agent_turns_session_status ON agent_turns(session_id, status);
+             CREATE INDEX IF NOT EXISTS idx_agent_turns_status ON agent_turns(status);
              CREATE TABLE IF NOT EXISTS media_jobs (
                  job_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, provider_id TEXT NOT NULL,
                  model_id TEXT NOT NULL, status TEXT NOT NULL, media_state TEXT NOT NULL,
@@ -257,6 +396,7 @@ impl StateStore {
                  process_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, pid INTEGER NOT NULL,
                  pgid INTEGER NOT NULL, boot_id TEXT NOT NULL, started_at INTEGER NOT NULL, status TEXT NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_processes_status ON processes(status);
              CREATE TABLE IF NOT EXISTS adoption_leases (
                  turn_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, lease_until_ms INTEGER NOT NULL
              );",
@@ -303,18 +443,65 @@ impl StateStore {
         conn.query_row(
             "SELECT turn_id,session_id,kind,status,boot_id,last_cursor,prepared_hash,created_at,updated_at FROM agent_turns WHERE turn_id=?1",
             params![turn_id],
-            |row| {
-                let kind = row.get::<_, String>(2)?;
-                let status = row.get::<_, String>(3)?;
-                Ok(AgentTurn {
-                    turn_id: row.get(0)?, session_id: row.get(1)?,
-                    kind: if kind == "generation" { TurnKind::Generation } else { TurnKind::Agent },
-                    status: TurnStatus::from_wire(&status), boot_id: row.get(4)?,
-                    last_cursor: row.get::<_, i64>(5)? as u64, prepared_hash: row.get(6)?,
-                    created_at: row.get::<_, i64>(7)? as u64, updated_at: row.get::<_, i64>(8)? as u64,
-                })
-            },
-        ).optional().map_err(Into::into)
+            row_to_agent_turn,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn update_turn_status(&self, turn_id: &str, status: TurnStatus) -> Result<bool> {
+        let now = now_ms() as i64;
+        let conn = self.inner.conn.lock().expect("state store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE agent_turns SET status=?2,updated_at=?3 WHERE turn_id=?1",
+            params![turn_id, status.as_str(), now],
+        )? == 1)
+    }
+
+    pub fn list_turns(
+        &self,
+        session_id: Option<&str>,
+        status: Option<TurnStatus>,
+        limit: Option<usize>,
+    ) -> Result<Vec<AgentTurn>> {
+        let conn = self.inner.conn.lock().expect("state store mutex poisoned");
+        let mut sql = String::from(
+            "SELECT turn_id,session_id,kind,status,boot_id,last_cursor,prepared_hash,created_at,updated_at FROM agent_turns",
+        );
+        let mut clauses = Vec::new();
+        let mut values: Vec<SqlValue> = Vec::new();
+        if let Some(session_id) = session_id {
+            clauses.push(format!("session_id=?{}", values.len() + 1));
+            values.push(SqlValue::Text(session_id.to_owned()));
+        }
+        if let Some(status) = status {
+            clauses.push(format!("status=?{}", values.len() + 1));
+            values.push(SqlValue::Text(status.as_str().to_owned()));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY updated_at DESC, created_at DESC, turn_id ASC");
+        if let Some(limit) = limit {
+            sql.push_str(&format!(" LIMIT ?{}", values.len() + 1));
+            values.push(SqlValue::Integer(limit.min(i64::MAX as usize) as i64));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), row_to_agent_turn)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn list_active_turns(&self) -> Result<Vec<AgentTurn>> {
+        let conn = self.inner.conn.lock().expect("state store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT turn_id,session_id,kind,status,boot_id,last_cursor,prepared_hash,created_at,updated_at
+             FROM agent_turns
+             WHERE status IN ('queued','running','materializing')
+             ORDER BY updated_at DESC, created_at DESC, turn_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_agent_turn)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     pub fn upsert_media_job(&self, job: &MediaJob) -> Result<()> {
@@ -378,6 +565,49 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn process(&self, process_id: &str) -> Result<Option<ProcessRecord>> {
+        let conn = self.inner.conn.lock().expect("state store mutex poisoned");
+        conn.query_row(
+            "SELECT process_id,turn_id,pid,pgid,boot_id,started_at,status FROM processes WHERE process_id=?1",
+            params![process_id],
+            row_to_process_record,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_processes(&self, status_filter: Option<&str>) -> Result<Vec<ProcessRecord>> {
+        let conn = self.inner.conn.lock().expect("state store mutex poisoned");
+        if let Some(status) = status_filter {
+            let mut stmt = conn.prepare(
+                "SELECT process_id,turn_id,pid,pgid,boot_id,started_at,status
+                 FROM processes WHERE status=?1 ORDER BY started_at ASC, process_id ASC",
+            )?;
+            let rows = stmt.query_map(params![status], row_to_process_record)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT process_id,turn_id,pid,pgid,boot_id,started_at,status
+                 FROM processes ORDER BY started_at ASC, process_id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_process_record)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        }
+    }
+
+    pub fn update_process_status(&self, process_id: &str, status: &str) -> Result<bool> {
+        let conn = self.inner.conn.lock().expect("state store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE processes SET status=?2 WHERE process_id=?1",
+            params![process_id, status],
+        )? == 1)
+    }
+
+    pub fn delete_process(&self, process_id: &str) -> Result<bool> {
+        let conn = self.inner.conn.lock().expect("state store mutex poisoned");
+        Ok(conn.execute("DELETE FROM processes WHERE process_id=?1", params![process_id])? == 1)
+    }
+
     /// Atomic acquire, renewal, or takeover. `ttl_ms` is measured from `now_ms`.
     pub fn acquire_adoption_lease(
         &self,
@@ -415,6 +645,14 @@ impl StateStore {
         )? == 1)
     }
 
+    pub fn release_adoption_lease(&self, turn_id: &str, owner_id: &str) -> Result<bool> {
+        let conn = self.inner.conn.lock().expect("state store mutex poisoned");
+        Ok(conn.execute(
+            "DELETE FROM adoption_leases WHERE turn_id=?1 AND owner_id=?2",
+            params![turn_id, owner_id],
+        )? == 1)
+    }
+
     pub fn adoption_lease(&self, turn_id: &str) -> Result<Option<(String, u64)>> {
         let conn = self.inner.conn.lock().expect("state store mutex poisoned");
         conn.query_row(
@@ -427,9 +665,43 @@ impl StateStore {
     }
 }
 
+fn row_to_agent_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTurn> {
+    let kind = row.get::<_, String>(2)?;
+    let status = row.get::<_, String>(3)?;
+    Ok(AgentTurn {
+        turn_id: row.get(0)?,
+        session_id: row.get(1)?,
+        kind: if kind == "generation" {
+            TurnKind::Generation
+        } else {
+            TurnKind::Agent
+        },
+        status: TurnStatus::from_wire(&status),
+        boot_id: row.get(4)?,
+        last_cursor: row.get::<_, i64>(5)? as u64,
+        prepared_hash: row.get(6)?,
+        created_at: row.get::<_, i64>(7)? as u64,
+        updated_at: row.get::<_, i64>(8)? as u64,
+    })
+}
+
+fn row_to_process_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProcessRecord> {
+    Ok(ProcessRecord {
+        process_id: row.get(0)?,
+        turn_id: row.get(1)?,
+        pid: row.get(2)?,
+        pgid: row.get(3)?,
+        boot_id: row.get(4)?,
+        started_at: row.get::<_, i64>(5)? as u64,
+        status: row.get(6)?,
+    })
+}
+
 struct RolloutLogInner {
     state: StateStore,
     boot_id: String,
+    cursors: Mutex<HashMap<(String, String), u64>>,
+    repaired: Mutex<HashSet<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -447,6 +719,8 @@ impl RolloutLog {
             inner: Arc::new(RolloutLogInner {
                 state,
                 boot_id: boot_id.into(),
+                cursors: Mutex::new(HashMap::new()),
+                repaired: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -483,8 +757,8 @@ impl RolloutLog {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        self.repair_path(&path)?;
-        let file_cursor = last_cursor_in_file(&path)?;
+        let cached_cursor =
+            self.ensure_repaired_and_cached(&event.session_id, &event.turn_id, &path)?;
         let mut conn = self
             .inner
             .state
@@ -505,7 +779,7 @@ impl RolloutLog {
             params![event.turn_id],
             |row| row.get::<_, i64>(0),
         )? as u64;
-        event.cursor = db_cursor.max(file_cursor).saturating_add(1);
+        event.cursor = db_cursor.max(cached_cursor).saturating_add(1);
         event.boot_id = self.inner.boot_id.clone();
         let line = serde_json::to_vec(&event)?;
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -517,6 +791,16 @@ impl RolloutLog {
             params![event.turn_id, event.cursor as i64, now],
         )?;
         tx.commit()?;
+        self.inner
+            .cursors
+            .lock()
+            .expect("rollout cursors mutex poisoned")
+            .insert((event.session_id.clone(), event.turn_id.clone()), event.cursor);
+        self.inner
+            .repaired
+            .lock()
+            .expect("rollout repaired mutex poisoned")
+            .insert(path);
         Ok(event)
     }
 
@@ -538,13 +822,16 @@ impl RolloutLog {
             .lock()
             .expect("rollout mutex poisoned");
         let path = self.path(session_id, turn_id);
-        self.repair_path(&path)?;
+        self.ensure_repaired_and_cached(session_id, turn_id, &path)?;
         if !path.exists() {
             return Ok(Vec::new());
         }
         let content = fs::read_to_string(path)?;
         let mut events = Vec::new();
         for (line, raw) in content.lines().enumerate() {
+            if raw.is_empty() {
+                continue;
+            }
             let event = serde_json::from_str::<EventEnvelope>(raw)
                 .map_err(|_| KernelError::InvalidRolloutLine { line })?;
             if event.cursor > after_cursor {
@@ -554,7 +841,8 @@ impl RolloutLog {
         Ok(events)
     }
 
-    /// Safely remove incomplete or malformed trailing records from all rollout files.
+    /// Safely remove incomplete or malformed trailing records from all rollout files
+    /// and refresh the in-memory cursor cache.
     pub fn repair_truncated_tail(&self) -> Result<u64> {
         let _guard = self
             .inner
@@ -567,23 +855,43 @@ impl RolloutLog {
         if !root.exists() {
             return Ok(0);
         }
-        let mut repaired = 0;
+        let mut repaired_bytes = 0;
         for session in fs::read_dir(root)? {
-            let session = session?.path();
-            if !session.is_dir() {
+            let session_path = session?.path();
+            if !session_path.is_dir() {
                 continue;
             }
-            for file in fs::read_dir(session)? {
+            let session_id = session_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
+            for file in fs::read_dir(&session_path)? {
                 let path = file?.path();
                 if path.extension().and_then(|extension| extension.to_str()) == Some("jsonl") {
-                    repaired += self.repair_path(&path)?;
+                    let (bytes, max_cursor) = self.repair_and_scan_path(&path)?;
+                    repaired_bytes += bytes;
+                    self.inner
+                        .repaired
+                        .lock()
+                        .expect("rollout repaired mutex poisoned")
+                        .insert(path.clone());
+                    if let (Some(session_id), Some(turn_id)) = (
+                        session_id.as_ref(),
+                        path.file_stem().and_then(|stem| stem.to_str()),
+                    ) {
+                        self.inner
+                            .cursors
+                            .lock()
+                            .expect("rollout cursors mutex poisoned")
+                            .insert((session_id.clone(), turn_id.to_owned()), max_cursor);
+                    }
                 }
             }
         }
-        Ok(repaired)
+        Ok(repaired_bytes)
     }
 
-    /// Safely repair one known rollout file.
+    /// Safely repair one known rollout file and refresh its cached cursor.
     pub fn repair_truncated_tail_for(&self, session_id: &str, turn_id: &str) -> Result<u64> {
         let _guard = self
             .inner
@@ -592,18 +900,67 @@ impl RolloutLog {
             .rollout_lock
             .lock()
             .expect("rollout mutex poisoned");
-        self.repair_path(&self.path(session_id, turn_id))
+        let path = self.path(session_id, turn_id);
+        let (repaired_bytes, max_cursor) = self.repair_and_scan_path(&path)?;
+        self.inner
+            .repaired
+            .lock()
+            .expect("rollout repaired mutex poisoned")
+            .insert(path);
+        self.inner
+            .cursors
+            .lock()
+            .expect("rollout cursors mutex poisoned")
+            .insert((session_id.to_owned(), turn_id.to_owned()), max_cursor);
+        Ok(repaired_bytes)
     }
 
-    fn repair_path(&self, path: &Path) -> Result<u64> {
+    fn ensure_repaired_and_cached(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        path: &Path,
+    ) -> Result<u64> {
+        let is_repaired = self
+            .inner
+            .repaired
+            .lock()
+            .expect("rollout repaired mutex poisoned")
+            .contains(path);
+        if is_repaired
+            && let Some(&cursor) = self
+                .inner
+                .cursors
+                .lock()
+                .expect("rollout cursors mutex poisoned")
+                .get(&(session_id.to_owned(), turn_id.to_owned()))
+        {
+            return Ok(cursor);
+        }
+        let (_, max_cursor) = self.repair_and_scan_path(path)?;
+        self.inner
+            .repaired
+            .lock()
+            .expect("rollout repaired mutex poisoned")
+            .insert(path.to_path_buf());
+        self.inner
+            .cursors
+            .lock()
+            .expect("rollout cursors mutex poisoned")
+            .insert((session_id.to_owned(), turn_id.to_owned()), max_cursor);
+        Ok(max_cursor)
+    }
+
+    fn repair_and_scan_path(&self, path: &Path) -> Result<(u64, u64)> {
         if !path.exists() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let mut bytes = Vec::new();
         File::open(path)?.read_to_end(&mut bytes)?;
         let original = bytes.len() as u64;
         let mut valid_end = 0usize;
         let mut offset = 0usize;
+        let mut max_cursor = 0u64;
         for chunk in bytes.split_inclusive(|b| *b == b'\n') {
             let has_newline = chunk.last() == Some(&b'\n');
             let line = if has_newline {
@@ -616,9 +973,10 @@ impl RolloutLog {
                 offset += chunk.len();
                 continue;
             }
-            if serde_json::from_slice::<EventEnvelope>(line).is_err() {
+            let Ok(event) = serde_json::from_slice::<EventEnvelope>(line) else {
                 break;
-            }
+            };
+            max_cursor = max_cursor.max(event.cursor);
             valid_end = offset + chunk.len();
             offset += chunk.len();
         }
@@ -627,24 +985,8 @@ impl RolloutLog {
             file.set_len(valid_end as u64)?;
             file.sync_data()?;
         }
-        Ok(original - valid_end as u64)
+        Ok((original - valid_end as u64, max_cursor))
     }
-}
-
-fn last_cursor_in_file(path: &Path) -> Result<u64> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let content = fs::read_to_string(path)?;
-    Ok(content
-        .lines()
-        .filter_map(|line| {
-            serde_json::from_str::<EventEnvelope>(line)
-                .ok()
-                .map(|e| e.cursor)
-        })
-        .max()
-        .unwrap_or(0))
 }
 
 pub struct RuntimeKernel {
@@ -663,6 +1005,7 @@ impl RuntimeKernel {
         let writer_lock = WriterLock::acquire(&state_dir, workspace_key, boot_id.clone())?;
         let state_store = StateStore::open(&state_dir)?;
         let rollout_log = RolloutLog::new(state_store.clone(), boot_id.clone());
+        rollout_log.repair_truncated_tail()?;
         Ok(Self {
             state_dir,
             boot_id,
@@ -850,5 +1193,254 @@ mod tests {
     fn compatibility_constructor_allocates_events() {
         let kernel = RuntimeKernel::new(PathBuf::from("/tmp/woohaa3-cli-test"), "boot-test");
         assert_eq!(kernel.next_event("s1", "t1", "accepted", "{}").cursor, 1);
+    }
+
+    #[test]
+    fn writer_lock_retains_file_on_drop_and_enforces_permissions() {
+        let dir = tempdir().unwrap();
+        let first = WriterLock::acquire(dir.path(), "workspace", "boot-1").unwrap();
+        let lock_path = first.path().to_path_buf();
+        let runtime_dir = dir.path().join("runtime");
+        assert_eq!(first.metadata().pid, std::process::id());
+        assert!(lock_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&runtime_dir).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(&lock_path).unwrap().mode() & 0o777, 0o600);
+        }
+
+        // Concurrent contention must return WriterBusy.
+        let dir_path = dir.path().to_path_buf();
+        let contended = std::thread::spawn(move || {
+            WriterLock::try_acquire(&dir_path, "workspace", "boot-2")
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(contended, Err(KernelError::WriterBusy(_))));
+
+        // Dropping the lock must NOT delete the lock file (prevents flock + unlink inode race).
+        drop(first);
+        assert!(lock_path.exists());
+
+        // Re-acquiring succeeds on the same lock file path.
+        let second = WriterLock::acquire(dir.path(), "workspace", "boot-3").unwrap();
+        assert_eq!(second.path(), lock_path.as_path());
+        assert_eq!(second.metadata().boot_id, "boot-3");
+    }
+
+    #[test]
+    fn rollout_log_high_volume_append_and_reopen_recovery() {
+        let dir = tempdir().unwrap();
+        let kernel = RuntimeKernel::open(dir.path(), "ws-perf").unwrap();
+        let log = kernel.rollout_log().unwrap().clone();
+        let boot_id = kernel.boot_id.clone();
+
+        let started = std::time::Instant::now();
+        for expected in 1..=2000_u64 {
+            let env = log
+                .append_event(EventEnvelope::new(
+                    "s-perf",
+                    "t-perf",
+                    0,
+                    &boot_id,
+                    "delta",
+                    format!(r#"{{"i":{expected}}}"#),
+                ))
+                .unwrap();
+            assert_eq!(env.cursor, expected);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "2000 rollout appends took too long ({elapsed:?}), O(N^2) regression?"
+        );
+
+        let tail = log.replay_since("s-perf", "t-perf", 1995).unwrap();
+        assert_eq!(tail.len(), 5);
+        assert_eq!(tail.first().unwrap().cursor, 1996);
+        assert_eq!(tail.last().unwrap().cursor, 2000);
+
+        // Simulate external truncated tail before reopening kernel.
+        let path = log.path("s-perf", "t-perf");
+        drop(log);
+        drop(kernel);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"truncated":true"#).unwrap();
+        drop(file);
+
+        // RuntimeKernel::open automatically repairs truncated tail and prewarms cursors.
+        let reopened = RuntimeKernel::open(dir.path(), "ws-perf").unwrap();
+        let next = reopened
+            .append_event("s-perf", "t-perf", "completed", "{}")
+            .unwrap();
+        assert_eq!(next.cursor, 2001);
+        assert_eq!(
+            reopened
+                .rollout_log()
+                .unwrap()
+                .replay_since("s-perf", "t-perf", 2000)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Explicit repair_truncated_tail_for also refreshes cache after external corruption.
+        let garbage = br#"{"bad"#;
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(garbage).unwrap();
+        drop(file);
+        assert_eq!(
+            reopened
+                .rollout_log()
+                .unwrap()
+                .repair_truncated_tail_for("s-perf", "t-perf")
+                .unwrap(),
+            garbage.len() as u64
+        );
+        let after_repair = reopened
+            .append_event("s-perf", "t-perf", "after_repair", "{}")
+            .unwrap();
+        assert_eq!(after_repair.cursor, 2002);
+    }
+
+    #[test]
+    fn state_store_processes_crud_and_turn_queries() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path()).unwrap();
+        assert!(now_ms() > 0);
+
+        // Processes CRUD
+        let p1 = ProcessRecord {
+            process_id: "proc-1".into(),
+            turn_id: "t-1".into(),
+            pid: 1001,
+            pgid: 1001,
+            boot_id: "boot-a".into(),
+            started_at: 100,
+            status: "running".into(),
+        };
+        let p2 = ProcessRecord {
+            process_id: "proc-2".into(),
+            turn_id: "t-2".into(),
+            pid: 1002,
+            pgid: 1002,
+            boot_id: "boot-a".into(),
+            started_at: 200,
+            status: "stopped".into(),
+        };
+        store.upsert_process(&p1).unwrap();
+        store.upsert_process(&p2).unwrap();
+
+        assert_eq!(store.process("proc-1").unwrap(), Some(p1.clone()));
+        assert_eq!(store.process("missing").unwrap(), None);
+        assert_eq!(store.list_processes(None).unwrap().len(), 2);
+        assert_eq!(store.list_processes(Some("running")).unwrap(), vec![p1.clone()]);
+        assert_eq!(store.list_processes(Some("stopped")).unwrap(), vec![p2.clone()]);
+
+        assert!(store.update_process_status("proc-1", "stopped").unwrap());
+        assert!(!store.update_process_status("missing", "stopped").unwrap());
+        assert_eq!(store.list_processes(Some("running")).unwrap().len(), 0);
+        assert_eq!(store.list_processes(Some("stopped")).unwrap().len(), 2);
+
+        assert!(store.delete_process("proc-2").unwrap());
+        assert!(!store.delete_process("proc-2").unwrap());
+        assert_eq!(store.list_processes(None).unwrap().len(), 1);
+
+        // Turn list / active turns / status updates
+        store
+            .upsert_turn("t-queued", "s-1", TurnKind::Agent, TurnStatus::Queued, "b1", None)
+            .unwrap();
+        store
+            .upsert_turn(
+                "t-running",
+                "s-1",
+                TurnKind::Agent,
+                TurnStatus::Running,
+                "b1",
+                Some("hash-1"),
+            )
+            .unwrap();
+        store
+            .upsert_turn(
+                "t-mat",
+                "s-2",
+                TurnKind::Generation,
+                TurnStatus::Materializing,
+                "b1",
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_turn(
+                "t-done",
+                "s-2",
+                TurnKind::Agent,
+                TurnStatus::Succeeded,
+                "b1",
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(store.list_turns(None, None, None).unwrap().len(), 4);
+        assert_eq!(store.list_turns(Some("s-1"), None, None).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .list_turns(Some("s-1"), Some(TurnStatus::Running), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.list_turns(None, None, Some(2)).unwrap().len(), 2);
+        assert_eq!(store.list_active_turns().unwrap().len(), 3);
+
+        assert!(store.update_turn_status("t-running", TurnStatus::Succeeded).unwrap());
+        assert!(!store.update_turn_status("missing", TurnStatus::Failed).unwrap());
+        assert_eq!(store.list_active_turns().unwrap().len(), 2);
+        assert_eq!(
+            store.turn("t-running").unwrap().unwrap().status,
+            TurnStatus::Succeeded
+        );
+    }
+
+    #[test]
+    fn adoption_lease_acquire_renew_takeover_and_release() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path()).unwrap();
+
+        // Acquire by owner A
+        assert!(store.acquire_adoption_lease("t-lease", "owner-a", 1000, 500).unwrap());
+        assert_eq!(
+            store.adoption_lease("t-lease").unwrap(),
+            Some(("owner-a".into(), 1500))
+        );
+
+        // Owner B cannot steal before expiry, nor renew, nor release
+        assert!(!store.acquire_adoption_lease("t-lease", "owner-b", 1200, 500).unwrap());
+        assert!(!store.renew_adoption_lease("t-lease", "owner-b", 1200, 500).unwrap());
+        assert!(!store.release_adoption_lease("t-lease", "owner-b").unwrap());
+
+        // Owner A can renew before expiry
+        assert!(store.renew_adoption_lease("t-lease", "owner-a", 1400, 500).unwrap());
+        assert_eq!(
+            store.adoption_lease("t-lease").unwrap(),
+            Some(("owner-a".into(), 1900))
+        );
+
+        // After expiry, owner B can take over
+        assert!(store.acquire_adoption_lease("t-lease", "owner-b", 1900, 500).unwrap());
+        assert_eq!(
+            store.adoption_lease("t-lease").unwrap(),
+            Some(("owner-b".into(), 2400))
+        );
+
+        // Owner A can no longer release B's lease, but B can release it
+        assert!(!store.release_adoption_lease("t-lease", "owner-a").unwrap());
+        assert!(store.release_adoption_lease("t-lease", "owner-b").unwrap());
+        assert_eq!(store.adoption_lease("t-lease").unwrap(), None);
+
+        // After release, owner A can acquire immediately
+        assert!(store.acquire_adoption_lease("t-lease", "owner-a", 2000, 500).unwrap());
     }
 }

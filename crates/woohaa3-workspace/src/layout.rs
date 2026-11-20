@@ -9,7 +9,8 @@
 //! │   ├── manifest.json
 //! │   ├── canvas.md
 //! │   └── bin/
-//! │       └── woohaa3-canvas        # 0755, 转发到 `woohaa3-cli canvas`
+//! │       ├── woohaa3-canvas      # 0755, Unix sh wrapper，转发到 `woohaa3-cli canvas`
+//! │       └── woohaa3-canvas.cmd  # Windows batch wrapper，转发到 `woohaa3-cli canvas`
 //! ├── shared/                      # 跨协作者交换文件
 //! └── runs/
 //!     └── <run_key>/
@@ -96,6 +97,11 @@ impl WorkspaceLayout {
     /// `.woohaa3/bin/woohaa3-canvas`。
     pub fn canvas_bin_path(&self) -> PathBuf {
         self.canvas_bin_dir().join("woohaa3-canvas")
+    }
+
+    /// `.woohaa3/bin/woohaa3-canvas.cmd`（Windows batch wrapper）。
+    pub fn canvas_cmd_wrapper_path(&self) -> PathBuf {
+        self.canvas_bin_dir().join("woohaa3-canvas.cmd")
     }
 
     /// `shared/`。
@@ -211,6 +217,10 @@ mod tests {
         assert_eq!(
             layout.canvas_bin_path(),
             Path::new("/ws/acct_1/cv_2/.woohaa3/bin/woohaa3-canvas")
+        );
+        assert_eq!(
+            layout.canvas_cmd_wrapper_path(),
+            Path::new("/ws/acct_1/cv_2/.woohaa3/bin/woohaa3-canvas.cmd")
         );
         assert_eq!(layout.shared_dir(), Path::new("/ws/acct_1/cv_2/shared"));
         assert_eq!(

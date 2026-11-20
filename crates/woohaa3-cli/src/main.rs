@@ -1,8 +1,10 @@
 mod engine_turn;
+mod ipc;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{self, BufRead},
@@ -15,14 +17,15 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
     sync::{Mutex, Notify},
 };
 use uuid::Uuid;
 use woohaa3_kernel::RuntimeKernel;
 use woohaa3_pkg::PackageManager;
 use woohaa3_protocol::{
-    EngineKind, JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId, RpcErrorCode, WireApi,
+    DaemonIdentityV2, EngineKind, JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId,
+    RpcErrorCode, TurnAdoptParams, TurnAdoptResult, TurnDrainParams, TurnDrainResult,
+    TurnListParams, TurnListResult, TurnSummary, WireApi,
 };
 use woohaa3_provider_host::{ProviderHost, ProviderPluginDescriptor, scan_provider_plugins};
 use woohaa3_workspace::{CanvasWorkspaceManager, PrepareWorkspaceSpec};
@@ -250,9 +253,96 @@ struct AppState {
     roots: Vec<PathBuf>,
     herdr: Arc<Mutex<Option<woohaa3_herdr::EmbeddedHerdrDriver>>>,
     active: Arc<engine_turn::ActiveMap>,
+    workspace_key: String,
+    auth_token: String,
+    started_at: u64,
+    runtime_version: String,
+    runtime_build: String,
     shutting_down: AtomicBool,
     shutdown: Notify,
 }
+
+fn generate_auth_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn compute_runtime_build() -> String {
+    if let Ok(over) = std::env::var("WOOHAA3_RUNTIME_BUILD")
+        && !over.trim().is_empty()
+    {
+        return over.trim().to_owned();
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(bytes) = std::fs::read(&exe)
+    {
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        return hex;
+    }
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_identity_file(state_dir: &Path, ident: &DaemonIdentityV2) -> Result<(), String> {
+    let runtime_dir = state_dir.join("runtime");
+    std::fs::create_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let final_path = runtime_dir.join("identity.json");
+    let tmp_path = runtime_dir.join(format!("identity.json.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(ident).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn read_identity_file(state_dir: &Path) -> Result<DaemonIdentityV2, String> {
+    let bytes = std::fs::read(state_dir.join("runtime/identity.json"))
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
 impl AppState {
     fn open(a: &RuntimeArgs) -> Result<Arc<Self>, String> {
         let kernel = RuntimeKernel::open(&a.state, &a.workspace_key).map_err(|e| e.to_string())?;
@@ -262,12 +352,21 @@ impl AppState {
         } else {
             scan_provider_plugins(&roots).map_err(|e| e.to_string())?
         };
+        let auth_token = std::env::var("WOOHAA3_DAEMON_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(generate_auth_token);
         Ok(Arc::new(Self {
             kernel: Arc::new(kernel),
             providers: Arc::new(ProviderHost::new(ds)),
             roots,
             herdr: Arc::new(Mutex::new(None)),
             active: Arc::new(Mutex::new(HashMap::new())),
+            workspace_key: a.workspace_key.clone(),
+            auth_token,
+            started_at: woohaa3_kernel::now_ms(),
+            runtime_version: env!("CARGO_PKG_VERSION").to_owned(),
+            runtime_build: compute_runtime_build(),
             shutting_down: AtomicBool::new(false),
             shutdown: Notify::new(),
         }))
@@ -303,20 +402,80 @@ fn need<'a>(p: &'a Value, k: &str) -> Result<&'a str, (i32, String)> {
         .ok_or((-32602, format!("{k} is required")))
 }
 
-async fn route(s: Arc<AppState>, req: JsonRpcRequest) -> JsonRpcResponse {
+async fn route(s: Arc<AppState>, req: JsonRpcRequest, require_auth: bool) -> JsonRpcResponse {
     let id = req.id.clone();
     if let Err(e) = req.validate() {
         return err(id, -32600, e.to_string());
     }
+    if require_auth {
+        match req.token.as_deref() {
+            Some(tok) if constant_time_eq(tok, &s.auth_token) => {}
+            _ => {
+                return JsonRpcResponse::failure(
+                    id,
+                    JsonRpcError::unauthorized("missing or invalid daemon token"),
+                );
+            }
+        }
+        match req.workspace_key.as_deref() {
+            Some(wk) if wk == s.workspace_key => {}
+            _ => {
+                return JsonRpcResponse::failure(
+                    id,
+                    JsonRpcError::workspace_mismatch(format!(
+                        "workspaceKey mismatch (expected `{}`)",
+                        s.workspace_key
+                    )),
+                );
+            }
+        }
+    } else {
+        if let Some(tok) = req.token.as_deref()
+            && !constant_time_eq(tok, &s.auth_token)
+        {
+            return JsonRpcResponse::failure(
+                id,
+                JsonRpcError::unauthorized("invalid daemon token"),
+            );
+        }
+        if let Some(wk) = req.workspace_key.as_deref()
+            && wk != s.workspace_key
+        {
+            return JsonRpcResponse::failure(
+                id,
+                JsonRpcError::workspace_mismatch(format!(
+                    "workspaceKey mismatch (expected `{}`)",
+                    s.workspace_key
+                )),
+            );
+        }
+    }
     let q = p(&req);
     let r = match req.method.as_str() {
-        "runtime.ping" => Ok(json!({"ok":true,"boot_id":s.kernel.boot_id})),
-        "runtime.status" => Ok(
-            json!({"ok":true,"boot_id":s.kernel.boot_id,"state_dir":s.kernel.state_dir,"shutting_down":s.shutting_down.load(Ordering::SeqCst)}),
-        ),
-        "runtime.shutdown" => {
+        "runtime.ping" | "daemon.ping" => Ok(json!({
+            "ok": true,
+            "boot_id": s.kernel.boot_id,
+            "workspaceKey": s.workspace_key,
+            "runtimeVersion": s.runtime_version,
+            "runtimeBuild": s.runtime_build,
+        })),
+        "runtime.status" | "daemon.health" => {
+            let active_turns = s.active.lock().await.len();
+            Ok(json!({
+                "ok": true,
+                "boot_id": s.kernel.boot_id,
+                "state_dir": s.kernel.state_dir,
+                "workspaceKey": s.workspace_key,
+                "startedAt": s.started_at,
+                "runtimeVersion": s.runtime_version,
+                "runtimeBuild": s.runtime_build,
+                "activeTurns": active_turns,
+                "shutting_down": s.shutting_down.load(Ordering::SeqCst),
+            }))
+        }
+        "runtime.shutdown" | "daemon.stop" => {
             s.shutdown().await;
-            Ok(json!({"ok":true}))
+            Ok(json!({"ok": true}))
         }
         "turn.run" => {
             engine_turn::run_turn(s.kernel.clone(), s.active.clone(), s.herdr.clone(), q).await
@@ -324,6 +483,9 @@ async fn route(s: Arc<AppState>, req: JsonRpcRequest) -> JsonRpcResponse {
         "turn.events" => events(&s, &q),
         "turn.query" => engine_turn::query_turn(&s.kernel, &q),
         "turn.cancel" => engine_turn::cancel_turn(&s.kernel, &s.active, &q).await,
+        "turn.adopt" => turn_adopt(&s, &q),
+        "turn.drain" => turn_drain(&s, &q).await,
+        "turn.list" => turn_list(&s, &q),
         "pkg.ensure" => engine_turn::pkg_ensure(&s.kernel, &q).await,
         "workspace.prepare" => workspace(&s, &q),
         "pkg.status" => pkg_status(&s, &q),
@@ -340,6 +502,106 @@ async fn route(s: Arc<AppState>, req: JsonRpcRequest) -> JsonRpcResponse {
         Ok(v) => good(id, v),
         Err((c, m)) => err(id, c, m),
     }
+}
+
+fn turn_adopt(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
+    let params: TurnAdoptParams =
+        serde_json::from_value(q.clone()).map_err(|e| (-32602, e.to_string()))?;
+    if params.turn_id.trim().is_empty() || params.owner_id.trim().is_empty() {
+        return Err((-32602, "turn_id and owner_id are required".into()));
+    }
+    let store = s
+        .kernel
+        .state_store()
+        .ok_or((-32603, "kernel is not opened".into()))?;
+    let ttl_ms = params.ttl_ms.unwrap_or(30_000).max(1);
+    let now = woohaa3_kernel::now_ms();
+    let adopted = store
+        .acquire_adoption_lease(&params.turn_id, &params.owner_id, now, ttl_ms)
+        .map_err(internal)?;
+    let lease = store.adoption_lease(&params.turn_id).map_err(internal)?;
+    let turn = store.turn(&params.turn_id).map_err(internal)?;
+    let result = TurnAdoptResult {
+        adopted,
+        turn_id: params.turn_id,
+        owner_id: lease.as_ref().map(|(owner, _)| owner.clone()),
+        lease_until_ms: lease.map(|(_, until)| until),
+        status: turn.as_ref().map(|t| t.status),
+        last_cursor: turn.map(|t| t.last_cursor),
+    };
+    serde_json::to_value(result).map_err(internal)
+}
+
+async fn turn_drain(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
+    let params: TurnDrainParams =
+        serde_json::from_value(q.clone()).map_err(|e| (-32602, e.to_string()))?;
+    let store = s
+        .kernel
+        .state_store()
+        .ok_or((-32603, "kernel is not opened".into()))?;
+    let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(15_000));
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(turn_id) = params.turn_id.as_deref() {
+            let turn = store.turn(turn_id).map_err(internal)?;
+            let active_in_mem = s.active.lock().await.contains_key(turn_id);
+            let done = match &turn {
+                Some(t) => t.status.is_terminal() && !active_in_mem,
+                None => !active_in_mem,
+            };
+            if done || std::time::Instant::now() >= deadline {
+                let remaining = s.active.lock().await.len();
+                let res = TurnDrainResult {
+                    drained: done,
+                    turn_id: Some(turn_id.to_owned()),
+                    status: turn.map(|t| t.status),
+                    remaining_active: remaining,
+                };
+                return serde_json::to_value(res).map_err(internal);
+            }
+        } else {
+            let active_mem = s.active.lock().await.len();
+            let active_db = store.list_active_turns().map_err(internal)?.len();
+            let remaining = active_mem.max(active_db);
+            if remaining == 0 || std::time::Instant::now() >= deadline {
+                let res = TurnDrainResult {
+                    drained: remaining == 0,
+                    turn_id: None,
+                    status: None,
+                    remaining_active: remaining,
+                };
+                return serde_json::to_value(res).map_err(internal);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn turn_list(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
+    let params: TurnListParams =
+        serde_json::from_value(q.clone()).map_err(|e| (-32602, e.to_string()))?;
+    let store = s
+        .kernel
+        .state_store()
+        .ok_or((-32603, "kernel is not opened".into()))?;
+    let rows = store
+        .list_turns(params.session_id.as_deref(), params.status, params.limit)
+        .map_err(internal)?;
+    let turns = rows
+        .into_iter()
+        .map(|t| TurnSummary {
+            turn_id: t.turn_id,
+            session_id: t.session_id,
+            kind: t.kind,
+            status: t.status,
+            boot_id: t.boot_id,
+            last_cursor: t.last_cursor,
+            prepared_hash: t.prepared_hash,
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+        })
+        .collect();
+    serde_json::to_value(TurnListResult { turns }).map_err(internal)
 }
 async fn run_turn(s: Arc<AppState>, q: Value) -> Result<Value, (i32, String)> {
     engine_turn::run_turn(s.kernel.clone(), s.active.clone(), s.herdr.clone(), q).await
@@ -456,6 +718,7 @@ async fn stream<R: tokio::io::AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     r: R,
     mut w: W,
     shutdown_on_eof: bool,
+    require_auth: bool,
 ) -> io::Result<()> {
     let mut lines = BufReader::new(r).lines();
     while let Some(line) = lines.next_line().await? {
@@ -463,7 +726,7 @@ async fn stream<R: tokio::io::AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             continue;
         }
         let res = match serde_json::from_str::<JsonRpcRequest>(&line) {
-            Ok(x) => route(s.clone(), x).await,
+            Ok(x) => route(s.clone(), x, require_auth).await,
             Err(e) => JsonRpcResponse::failure("0", JsonRpcError::parse_error(e.to_string())),
         };
         w.write_all(
@@ -483,12 +746,19 @@ async fn stream<R: tokio::io::AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
     Ok(())
 }
-async fn socket_server(s: Arc<AppState>, l: UnixListener) -> io::Result<()> {
+async fn socket_server(s: Arc<AppState>, l: ipc::IpcListener) -> io::Result<()> {
     loop {
         tokio::select! {
-            _=s.shutdown.notified()=>break,
-            _=shutdown_signal()=>{s.shutdown().await;break},
-            a=l.accept()=>{let(st,_)=a?;let ss=s.clone();tokio::spawn(async move{let(r,w)=st.into_split();let _=stream(ss,r,w,false).await;});}
+            _ = s.shutdown.notified() => break,
+            _ = shutdown_signal() => { s.shutdown().await; break },
+            a = l.accept() => {
+                let st = a?;
+                let ss = s.clone();
+                tokio::spawn(async move {
+                    let (r, w) = tokio::io::split(st);
+                    let _ = stream(ss, r, w, false, true).await;
+                });
+            }
         }
     }
     Ok(())
@@ -506,12 +776,15 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
-async fn socket_rpc(p: &Path, r: JsonRpcRequest) -> Result<Value, String> {
-    let mut s = UnixStream::connect(p).await.map_err(|e| e.to_string())?;
+async fn socket_rpc(endpoint: &ipc::IpcEndpoint, r: JsonRpcRequest) -> Result<Value, String> {
+    let mut s = ipc::IpcStream::connect(endpoint)
+        .await
+        .map_err(|e| e.to_string())?;
     s.write_all(serde_json::to_string(&r).unwrap().as_bytes())
         .await
         .map_err(|e| e.to_string())?;
     s.write_all(b"\n").await.map_err(|e| e.to_string())?;
+    s.flush().await.map_err(|e| e.to_string())?;
     let mut l = String::new();
     BufReader::new(s)
         .read_line(&mut l)
@@ -523,44 +796,55 @@ async fn daemon(d: DaemonCommand) -> Result<(), String> {
     let a = match &d.action {
         DaemonAction::Start(a) | DaemonAction::Status(a) | DaemonAction::Stop(a) => a.clone(),
     };
-    let sock = d
-        .socket
-        .unwrap_or_else(|| a.state.join("runtime/daemon.sock"));
     match d.action {
         DaemonAction::Start(_) => {
             // 先拿到 WriterLock，避免二次启动误删仍被存活 daemon 占用的 socket。
             let s = AppState::open(&a)?;
-            tokio::fs::create_dir_all(sock.parent().unwrap_or(Path::new(".")))
-                .await
-                .map_err(|e| e.to_string())?;
-            let _ = tokio::fs::remove_file(&sock).await;
-            let ident = json!({"pid":std::process::id(),"boot_id":s.kernel.boot_id,"socket":sock,"state_dir":s.kernel.state_dir});
-            tokio::fs::write(
-                a.state.join("runtime/identity.json"),
-                serde_json::to_vec_pretty(&ident).unwrap(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            socket_server(s, UnixListener::bind(sock).map_err(|e| e.to_string())?)
-                .await
-                .map_err(|e| e.to_string())
+            let endpoint =
+                ipc::resolve_daemon_endpoint(&a.state, &a.workspace_key, d.socket.as_deref());
+            ipc::cleanup_stale_endpoint(&endpoint).map_err(|e| e.to_string())?;
+            let listener = ipc::IpcListener::bind(&endpoint).map_err(|e| e.to_string())?;
+            let ident = DaemonIdentityV2::new(
+                &s.workspace_key,
+                std::process::id(),
+                ipc::endpoint_display(&endpoint),
+                &s.auth_token,
+                s.started_at,
+                &s.runtime_version,
+                &s.runtime_build,
+                &s.kernel.boot_id,
+                s.kernel.state_dir.to_string_lossy(),
+            );
+            write_identity_file(&a.state, &ident)?;
+            let result = socket_server(s, listener).await.map_err(|e| e.to_string());
+            let _ = ipc::cleanup_stale_endpoint(&endpoint);
+            result
         }
         DaemonAction::Status(_) => {
-            let i: Value = serde_json::from_slice(
-                &tokio::fs::read(a.state.join("runtime/identity.json"))
-                    .await
-                    .map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            let r = socket_rpc(&sock, JsonRpcRequest::new("status", "runtime.ping")).await?;
-            println!("{}", json!({"identity":i,"response":r}));
+            let ident = read_identity_file(&a.state)?;
+            let endpoint = match d.socket.as_deref() {
+                Some(override_sock) => {
+                    ipc::resolve_daemon_endpoint(&a.state, &a.workspace_key, Some(override_sock))
+                }
+                None => ipc::endpoint_from_str(&ident.socket_path),
+            };
+            let req = JsonRpcRequest::new("status", "runtime.ping")
+                .with_auth(&ident.token, &a.workspace_key);
+            let r = socket_rpc(&endpoint, req).await?;
+            println!("{}", json!({"identity": ident, "response": r}));
             Ok(())
         }
         DaemonAction::Stop(_) => {
-            println!(
-                "{}",
-                socket_rpc(&sock, JsonRpcRequest::new("stop", "runtime.shutdown")).await?
-            );
+            let ident = read_identity_file(&a.state)?;
+            let endpoint = match d.socket.as_deref() {
+                Some(override_sock) => {
+                    ipc::resolve_daemon_endpoint(&a.state, &a.workspace_key, Some(override_sock))
+                }
+                None => ipc::endpoint_from_str(&ident.socket_path),
+            };
+            let req = JsonRpcRequest::new("stop", "runtime.shutdown")
+                .with_auth(&ident.token, &a.workspace_key);
+            println!("{}", socket_rpc(&endpoint, req).await?);
             Ok(())
         }
     }
@@ -677,25 +961,53 @@ fn agent_run_params(run: &AgentRun) -> Result<Value, String> {
     }))
 }
 
-async fn daemon_alive(sock: &Path) -> bool {
-    if !sock.exists() {
-        return false;
+struct LiveDaemonClient {
+    endpoint: ipc::IpcEndpoint,
+    token: String,
+    workspace_key: String,
+}
+
+async fn discover_live_daemon(state_dir: &Path, workspace_key: &str) -> Option<LiveDaemonClient> {
+    let ident = read_identity_file(state_dir).ok()?;
+    if ident.workspace_key != workspace_key {
+        return None;
     }
-    let ping = JsonRpcRequest::new("ping", "runtime.ping");
-    match tokio::time::timeout(Duration::from_millis(750), socket_rpc(sock, ping)).await {
-        Ok(Ok(value)) => value
-            .get("result")
-            .and_then(|result| result.get("ok"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        _ => false,
+    let endpoint = ipc::endpoint_from_str(&ident.socket_path);
+    if let ipc::IpcEndpoint::UnixSocket(ref path) = endpoint
+        && !path.exists()
+    {
+        return None;
+    }
+    let ping = JsonRpcRequest::new("ping", "runtime.ping")
+        .with_auth(&ident.token, &ident.workspace_key);
+    match tokio::time::timeout(Duration::from_millis(750), socket_rpc(&endpoint, ping)).await {
+        Ok(Ok(value))
+            if value
+                .get("result")
+                .and_then(|result| result.get("ok"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false) =>
+        {
+            Some(LiveDaemonClient {
+                endpoint,
+                token: ident.token,
+                workspace_key: ident.workspace_key,
+            })
+        }
+        _ => None,
     }
 }
 
-async fn rpc_result(sock: &Path, method: &str, params: Value) -> Result<Value, String> {
+async fn rpc_result(
+    client: &LiveDaemonClient,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     let response = socket_rpc(
-        sock,
-        JsonRpcRequest::new(method, method).with_params(params),
+        &client.endpoint,
+        JsonRpcRequest::new(method, method)
+            .with_params(params)
+            .with_auth(&client.token, &client.workspace_key),
     )
     .await?;
     if let Some(error) = response.get("error") {
@@ -708,10 +1020,10 @@ async fn rpc_result(sock: &Path, method: &str, params: Value) -> Result<Value, S
     Ok(response.get("result").cloned().unwrap_or(Value::Null))
 }
 
-async fn poll_remote_turn(sock: &Path, turn_id: &str) -> Result<Value, String> {
+async fn poll_remote_turn(client: &LiveDaemonClient, turn_id: &str) -> Result<Value, String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        let queried = rpc_result(sock, "turn.query", json!({"turn_id": turn_id})).await?;
+        let queried = rpc_result(client, "turn.query", json!({"turn_id": turn_id})).await?;
         if engine_turn::status_is_terminal(&queried) {
             return Ok(queried);
         }
@@ -741,14 +1053,13 @@ async fn poll_local_turn(state: &AppState, turn_id: &str) -> Result<Value, Strin
 }
 
 async fn direct_agent(a: AgentCommand) -> Result<(), String> {
-    let sock = a.runtime.state.join("runtime/daemon.sock");
-    let alive = daemon_alive(&sock).await;
+    let live = discover_live_daemon(&a.runtime.state, &a.runtime.workspace_key).await;
     match a.action {
         AgentAction::Run(run) => {
             let wait = should_wait(&run);
             let params = agent_run_params(&run)?;
-            if alive {
-                let accepted = rpc_result(&sock, "turn.run", params).await?;
+            if let Some(client) = live.as_ref() {
+                let accepted = rpc_result(client, "turn.run", params).await?;
                 if !wait {
                     return out(accepted);
                 }
@@ -762,9 +1073,9 @@ async fn direct_agent(a: AgentCommand) -> Result<(), String> {
                     .and_then(Value::as_str)
                     .unwrap_or("default")
                     .to_owned();
-                let queried = poll_remote_turn(&sock, &turn_id).await?;
+                let queried = poll_remote_turn(client, &turn_id).await?;
                 let events = rpc_result(
-                    &sock,
+                    client,
                     "turn.events",
                     json!({"session_id": session_id, "turn_id": turn_id}),
                 )
@@ -808,18 +1119,22 @@ async fn direct_agent(a: AgentCommand) -> Result<(), String> {
         }
         AgentAction::Events { session, turn, since } => {
             let params = json!({"session_id": session, "turn_id": turn, "since": since});
-            if alive {
-                out(rpc_result(&sock, "turn.events", params).await?)
+            if let Some(client) = live.as_ref() {
+                out(rpc_result(client, "turn.events", params).await?)
             } else {
                 let state = AppState::open(&a.runtime)?;
                 out(events(&state, &params).map_err(|(_, err)| err)?)
             }
         }
         AgentAction::Ls => {
-            if !alive {
-                let _ = AppState::open(&a.runtime)?;
+            if let Some(client) = live.as_ref() {
+                let list = rpc_result(client, "turn.list", json!({})).await?;
+                out(list.get("turns").cloned().unwrap_or_else(|| json!([])))
+            } else {
+                let state = AppState::open(&a.runtime)?;
+                let list = turn_list(&state, &json!({})).map_err(|(_, err)| err)?;
+                out(list.get("turns").cloned().unwrap_or_else(|| json!([])))
             }
-            out(Vec::<Value>::new())
         }
     }
 }
@@ -968,7 +1283,7 @@ async fn main() -> std::process::ExitCode {
                     Ok(s) => {
                         let i = tokio::io::stdin();
                         let o = tokio::io::stdout();
-                        stream(s, i, o, true).await.map_err(|e| e.to_string())
+                        stream(s, i, o, true, false).await.map_err(|e| e.to_string())
                     }
                     Err(e) => Err(e),
                 }

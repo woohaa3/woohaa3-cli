@@ -8,6 +8,7 @@
 //! 允许从外部请求反序列化进内存，但 [`Serialize`] 与 [`Debug`] 一律脱敏，避免
 //! 凭据落入账本、配置落盘或诊断日志。
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -625,6 +626,386 @@ impl NormalizedTurnEvent {
     }
 }
 
+/// `identity.json` v2 的固定 schema 版本号。
+pub const DAEMON_IDENTITY_SCHEMA_VERSION: u32 = 2;
+
+/// Daemon 身份快照（`<state>/runtime/identity.json`，`schemaVersion = 2`）。
+///
+/// 序列化遵循 `camelCase` wire 规范（同时接受 `snake_case` 别名反序列化）。
+/// `token` 允许经 `Serialize` / `Deserialize` 正常读写 `identity.json`，
+/// 但在 [`fmt::Debug`] 输出中一律脱敏为 `"[REDACTED]"`。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonIdentityV2 {
+    /// 身份快照 schema 版本，固定为 [`DAEMON_IDENTITY_SCHEMA_VERSION`]（`2`）。
+    #[serde(alias = "schema_version")]
+    pub schema_version: u32,
+    /// 工作区逻辑键。
+    #[serde(alias = "workspace_key")]
+    pub workspace_key: String,
+    /// Daemon 进程 PID。
+    pub pid: u32,
+    /// IPC 端点路径（Unix Domain Socket 路径或 Windows Named Pipe 名称）。
+    #[serde(alias = "socket_path")]
+    pub socket_path: String,
+    /// 认证令牌（通常为 32 字节随机 hex）；`Debug` 脱敏，`Serialize`/`Deserialize` 正常落盘。
+    pub token: String,
+    /// 启动时间戳（Unix 毫秒）。
+    #[serde(alias = "started_at")]
+    pub started_at: u64,
+    /// 运行时语义版本号（例如 `0.1.0`）。
+    #[serde(alias = "runtime_version")]
+    pub runtime_version: String,
+    /// 运行时构建标识（例如二进制 SHA-256 摘要，用于升级 drain 判定）。
+    #[serde(default, alias = "runtime_build")]
+    pub runtime_build: String,
+    /// 当前 daemon 进程的唯一 boot id。
+    #[serde(default, alias = "boot_id")]
+    pub boot_id: String,
+    /// 状态目录路径。
+    #[serde(default, alias = "state_dir")]
+    pub state_dir: String,
+}
+
+impl DaemonIdentityV2 {
+    /// 构造 `schema_version = 2` 的身份快照。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        workspace_key: impl Into<String>,
+        pid: u32,
+        socket_path: impl Into<String>,
+        token: impl Into<String>,
+        started_at: u64,
+        runtime_version: impl Into<String>,
+        runtime_build: impl Into<String>,
+        boot_id: impl Into<String>,
+        state_dir: impl Into<String>,
+    ) -> Self {
+        Self {
+            schema_version: DAEMON_IDENTITY_SCHEMA_VERSION,
+            workspace_key: workspace_key.into(),
+            pid,
+            socket_path: socket_path.into(),
+            token: token.into(),
+            started_at,
+            runtime_version: runtime_version.into(),
+            runtime_build: runtime_build.into(),
+            boot_id: boot_id.into(),
+            state_dir: state_dir.into(),
+        }
+    }
+
+    /// 检查快照是否满足 v2 最小合法性约束（schema 版本、非空身份字段、有效 PID 与时间戳）。
+    pub fn is_valid(&self) -> bool {
+        self.schema_version == DAEMON_IDENTITY_SCHEMA_VERSION
+            && !self.workspace_key.trim().is_empty()
+            && self.pid > 0
+            && !self.socket_path.trim().is_empty()
+            && !self.token.trim().is_empty()
+            && self.started_at > 0
+            && !self.runtime_version.trim().is_empty()
+    }
+}
+
+impl fmt::Debug for DaemonIdentityV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonIdentityV2")
+            .field("schema_version", &self.schema_version)
+            .field("workspace_key", &self.workspace_key)
+            .field("pid", &self.pid)
+            .field("socket_path", &self.socket_path)
+            .field("token", &"[REDACTED]")
+            .field("started_at", &self.started_at)
+            .field("runtime_version", &self.runtime_version)
+            .field("runtime_build", &self.runtime_build)
+            .field("boot_id", &self.boot_id)
+            .field("state_dir", &self.state_dir)
+            .finish()
+    }
+}
+
+/// Host Bridge 回调鉴权凭据（`token` / `workspace_key` / 可选 HMAC `hl1` `lease_id`）。
+///
+/// 允许正常序列化与反序列化用于本机 IPC 传输，但 [`fmt::Debug`] 对 `token` 脱敏。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostBridgeAuth {
+    /// Host Bridge 认证令牌。
+    pub token: String,
+    /// 工作区逻辑键。
+    #[serde(alias = "workspaceKey")]
+    pub workspace_key: String,
+    /// 可选宿主签发的 HMAC `hl1` 回合租约 id。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "leaseId")]
+    pub lease_id: Option<String>,
+}
+
+impl HostBridgeAuth {
+    /// 构造 Host Bridge 鉴权信息。
+    pub fn new(
+        token: impl Into<String>,
+        workspace_key: impl Into<String>,
+        lease_id: Option<String>,
+    ) -> Self {
+        Self {
+            token: token.into(),
+            workspace_key: workspace_key.into(),
+            lease_id,
+        }
+    }
+}
+
+impl fmt::Debug for HostBridgeAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostBridgeAuth")
+            .field("token", &"[REDACTED]")
+            .field("workspace_key", &self.workspace_key)
+            .field("lease_id", &self.lease_id)
+            .finish()
+    }
+}
+
+/// `turn.adopt` RPC 请求参数（基于 SQLite CAS 租约接管在途回合）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnAdoptParams {
+    /// 目标回合 id。
+    #[serde(alias = "turnId")]
+    pub turn_id: String,
+    /// 接管者唯一标识（例如宿主实例 id）。
+    #[serde(alias = "ownerId")]
+    pub owner_id: String,
+    /// 租约有效期（毫秒）；缺省由 daemon 采用默认 TTL。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "ttlMs")]
+    pub ttl_ms: Option<u64>,
+}
+
+/// `turn.adopt` RPC 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnAdoptResult {
+    /// 本次调用是否成功获得或续约了接管租约。
+    pub adopted: bool,
+    /// 目标回合 id。
+    #[serde(alias = "turnId")]
+    pub turn_id: String,
+    /// 当前持有租约的 owner id（抢占失败时可用于诊断当前持有者）。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "ownerId")]
+    pub owner_id: Option<String>,
+    /// 当前租约截止时间戳（Unix 毫秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "leaseUntilMs")]
+    pub lease_until_ms: Option<u64>,
+    /// 回合当前状态（若存在）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TurnStatus>,
+    /// 回合最新持久化事件游标（若存在）。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "lastCursor")]
+    pub last_cursor: Option<u64>,
+}
+
+/// `turn.drain` RPC 请求参数（等待单个或全部在途回合排空）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TurnDrainParams {
+    /// 可选目标回合 id；省略时排空全部在途回合。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "turnId")]
+    pub turn_id: Option<String>,
+    /// 可选最长等待超时（毫秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeoutMs")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// `turn.drain` RPC 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnDrainResult {
+    /// 是否已在超时前完成排空。
+    pub drained: bool,
+    /// 若按单回合排空，回传该回合 id。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "turnId")]
+    pub turn_id: Option<String>,
+    /// 若按单回合排空，回传该回合最新状态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TurnStatus>,
+    /// 返回时仍处于活跃状态的回合数量。
+    #[serde(default, alias = "remainingActive")]
+    pub remaining_active: usize,
+}
+
+/// `turn.list` RPC 请求参数。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TurnListParams {
+    /// 可选按会话 id 过滤。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "sessionId")]
+    pub session_id: Option<String>,
+    /// 可选按状态过滤。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TurnStatus>,
+    /// 可选返回条数上限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// `turn.list` 返回的单条回合摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSummary {
+    /// 回合 id。
+    #[serde(alias = "turnId")]
+    pub turn_id: String,
+    /// 会话 id。
+    #[serde(alias = "sessionId")]
+    pub session_id: String,
+    /// 回合类型。
+    pub kind: TurnKind,
+    /// 回合状态。
+    pub status: TurnStatus,
+    /// 创建或最近写入该回合的 daemon boot id。
+    #[serde(alias = "bootId")]
+    pub boot_id: String,
+    /// 最近事件游标。
+    #[serde(alias = "lastCursor")]
+    pub last_cursor: u64,
+    /// 可选已准备输入摘要哈希。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "preparedHash")]
+    pub prepared_hash: Option<String>,
+    /// 创建时间戳（Unix 毫秒）。
+    #[serde(alias = "createdAt")]
+    pub created_at: u64,
+    /// 最近更新时间戳（Unix 毫秒）。
+    #[serde(alias = "updatedAt")]
+    pub updated_at: u64,
+}
+
+/// `turn.list` RPC 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TurnListResult {
+    /// 符合条件的回合列表。
+    #[serde(default)]
+    pub turns: Vec<TurnSummary>,
+}
+
+fn default_proc_kind() -> String {
+    "stdio".to_owned()
+}
+
+/// `proc.ensure` RPC 请求参数（启动或复用受监管的本机长驻子进程）。
+///
+/// `env` 与 `http_headers` 可能包含短期凭据，因此 [`fmt::Debug`] 仅输出键名并脱敏值。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcEnsureParams {
+    /// 可选显式进程 id；省略时由 daemon 基于 `(adapter_id, owner, connection_id)` 派生。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "processId")]
+    pub process_id: Option<String>,
+    /// 适配器标识（如 `opencode-server`、`codebuddy-server`）。
+    #[serde(alias = "adapterId")]
+    pub adapter_id: String,
+    /// 归属者标识。
+    pub owner: String,
+    /// 连接标识。
+    #[serde(alias = "connectionId")]
+    pub connection_id: String,
+    /// 可选触发请求 id。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "requestId")]
+    pub request_id: Option<String>,
+    /// 可选关联回合 id。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "turnId")]
+    pub turn_id: Option<String>,
+    /// 要启动的可执行文件。
+    pub command: String,
+    /// 命令行参数。
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// 子进程工作目录。
+    pub cwd: String,
+    /// 附加环境变量。
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// 传输模式（`"http"` 或 `"stdio"`）。
+    #[serde(default = "default_proc_kind")]
+    pub kind: String,
+    /// HTTP 模式端口范围下界（含）。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "portMin")]
+    pub port_min: Option<u16>,
+    /// HTTP 模式端口范围上界（含）。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "portMax")]
+    pub port_max: Option<u16>,
+    /// 可选 HTTP 请求头。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "httpHeaders")]
+    pub http_headers: Option<BTreeMap<String, String>>,
+}
+
+impl fmt::Debug for ProcEnsureParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        let header_keys: Option<Vec<&str>> = self
+            .http_headers
+            .as_ref()
+            .map(|headers| headers.keys().map(String::as_str).collect());
+        f.debug_struct("ProcEnsureParams")
+            .field("process_id", &self.process_id)
+            .field("adapter_id", &self.adapter_id)
+            .field("owner", &self.owner)
+            .field("connection_id", &self.connection_id)
+            .field("request_id", &self.request_id)
+            .field("turn_id", &self.turn_id)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env_keys", &env_keys)
+            .field("kind", &self.kind)
+            .field("port_min", &self.port_min)
+            .field("port_max", &self.port_max)
+            .field("http_header_keys", &header_keys)
+            .finish()
+    }
+}
+
+/// 受监管进程记录视图（对应 `StateStore::processes` 及 `proc.*` 响应）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcRecordView {
+    /// 进程稳定 id。
+    #[serde(alias = "processId")]
+    pub process_id: String,
+    /// 关联回合 id。
+    #[serde(alias = "turnId")]
+    pub turn_id: String,
+    /// 操作系统 PID。
+    pub pid: i64,
+    /// 操作系统进程组 PGID（Windows 上通常与 PID 一致或为 0）。
+    pub pgid: i64,
+    /// 启动该进程的 daemon boot id。
+    #[serde(alias = "bootId")]
+    pub boot_id: String,
+    /// 启动时间戳（Unix 毫秒）。
+    #[serde(alias = "startedAt")]
+    pub started_at: u64,
+    /// 当前状态（例如 `running`、`stopping`、`stopped`、`exited`、`unknown`）。
+    pub status: String,
+    /// 可选适配器标识。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "adapterId")]
+    pub adapter_id: Option<String>,
+    /// 可选归属者标识。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// 可选连接标识。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "connectionId")]
+    pub connection_id: Option<String>,
+    /// 可选传输模式（`http` / `stdio`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// HTTP 模式回环地址。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "loopbackUrl")]
+    pub loopback_url: Option<String>,
+    /// Stdio 模式本地端点路径。
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "stdioPath")]
+    pub stdio_path: Option<String>,
+}
+
+/// `proc.query` RPC 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcQueryResult {
+    /// 是否找到匹配进程记录。
+    pub found: bool,
+    /// 匹配到的进程视图。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcRecordView>,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -931,5 +1312,220 @@ mod tests {
         );
         assert_eq!(events[2].event_type(), "tool-started");
         assert_eq!(events[3].event_type(), "tool-completed");
+    }
+
+    #[test]
+    fn daemon_identity_v2_uses_camel_case_and_redacts_debug_token() {
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let identity = DaemonIdentityV2::new(
+            "ws-main",
+            4242,
+            "/tmp/woohaa3/daemon.sock",
+            TOKEN,
+            1_730_000_000_000,
+            "0.1.0",
+            "sha256:deadbeef",
+            "boot-1",
+            "/tmp/woohaa3",
+        );
+        assert_eq!(identity.schema_version, DAEMON_IDENTITY_SCHEMA_VERSION);
+        assert_eq!(identity.schema_version, 2);
+        assert!(identity.is_valid());
+
+        let value = serde_json::to_value(&identity).unwrap();
+        assert_eq!(value["schemaVersion"], json!(2));
+        assert_eq!(value["workspaceKey"], json!("ws-main"));
+        assert_eq!(value["pid"], json!(4242));
+        assert_eq!(value["socketPath"], json!("/tmp/woohaa3/daemon.sock"));
+        assert_eq!(value["token"], json!(TOKEN));
+        assert_eq!(value["startedAt"], json!(1_730_000_000_000_u64));
+        assert_eq!(value["runtimeVersion"], json!("0.1.0"));
+        assert_eq!(value["runtimeBuild"], json!("sha256:deadbeef"));
+        assert_eq!(value["bootId"], json!("boot-1"));
+        assert_eq!(value["stateDir"], json!("/tmp/woohaa3"));
+
+        let decoded: DaemonIdentityV2 = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, identity);
+
+        // 也接受 snake_case 别名反序列化
+        let snake_decoded: DaemonIdentityV2 = serde_json::from_value(json!({
+            "schema_version": 2,
+            "workspace_key": "ws-snake",
+            "pid": 100,
+            "socket_path": "/tmp/s.sock",
+            "token": TOKEN,
+            "started_at": 12345,
+            "runtime_version": "0.1.0"
+        }))
+        .unwrap();
+        assert_eq!(snake_decoded.workspace_key, "ws-snake");
+        assert!(snake_decoded.is_valid());
+
+        // 缺少 schemaVersion 时拒绝反序列化
+        let legacy = json!({
+            "workspaceKey": "ws-main",
+            "pid": 100,
+            "socketPath": "/tmp/s.sock",
+            "token": TOKEN,
+            "startedAt": 12345,
+            "runtimeVersion": "0.1.0"
+        });
+        assert!(serde_json::from_value::<DaemonIdentityV2>(legacy).is_err());
+
+        // Debug 必须脱敏 token
+        let debug = format!("{identity:?}");
+        let pretty = format!("{identity:#?}");
+        for rendered in [&debug, &pretty] {
+            assert!(!rendered.contains(TOKEN), "{rendered}");
+            assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn host_bridge_auth_round_trips_and_redacts_debug() {
+        const TOKEN: &str = "host-bridge-secret-token";
+        let auth = HostBridgeAuth::new(TOKEN, "ws-1", Some("hl1.sig".to_owned()));
+        let value = serde_json::to_value(&auth).unwrap();
+        assert_eq!(value["token"], json!(TOKEN));
+        assert_eq!(value["workspace_key"], json!("ws-1"));
+        assert_eq!(value["lease_id"], json!("hl1.sig"));
+
+        let decoded: HostBridgeAuth = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, auth);
+
+        let camel: HostBridgeAuth = serde_json::from_value(json!({
+            "token": TOKEN,
+            "workspaceKey": "ws-1",
+            "leaseId": "hl1.sig"
+        }))
+        .unwrap();
+        assert_eq!(camel, auth);
+
+        let debug = format!("{auth:?}");
+        assert!(!debug.contains(TOKEN));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn turn_control_and_proc_rpc_types_round_trip() {
+        let adopt_params: TurnAdoptParams = serde_json::from_value(json!({
+            "turnId": "t-1",
+            "ownerId": "host-a",
+            "ttlMs": 15000
+        }))
+        .unwrap();
+        assert_eq!(adopt_params.turn_id, "t-1");
+        assert_eq!(adopt_params.owner_id, "host-a");
+        assert_eq!(adopt_params.ttl_ms, Some(15000));
+
+        let adopt_result = TurnAdoptResult {
+            adopted: true,
+            turn_id: "t-1".to_owned(),
+            owner_id: Some("host-a".to_owned()),
+            lease_until_ms: Some(25_000),
+            status: Some(TurnStatus::Running),
+            last_cursor: Some(7),
+        };
+        let encoded = serde_json::to_string(&adopt_result).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TurnAdoptResult>(&encoded).unwrap(),
+            adopt_result
+        );
+
+        let drain_params: TurnDrainParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(drain_params, TurnDrainParams::default());
+        let drain_result = TurnDrainResult {
+            drained: true,
+            turn_id: Some("t-1".to_owned()),
+            status: Some(TurnStatus::Succeeded),
+            remaining_active: 0,
+        };
+        assert_eq!(
+            serde_json::from_value::<TurnDrainResult>(serde_json::to_value(&drain_result).unwrap())
+                .unwrap(),
+            drain_result
+        );
+
+        let list_params: TurnListParams = serde_json::from_value(json!({
+            "sessionId": "s-1",
+            "status": "running",
+            "limit": 20
+        }))
+        .unwrap();
+        assert_eq!(list_params.session_id.as_deref(), Some("s-1"));
+        assert_eq!(list_params.status, Some(TurnStatus::Running));
+        assert_eq!(list_params.limit, Some(20));
+
+        let list_result = TurnListResult {
+            turns: vec![TurnSummary {
+                turn_id: "t-1".to_owned(),
+                session_id: "s-1".to_owned(),
+                kind: TurnKind::Agent,
+                status: TurnStatus::Running,
+                boot_id: "boot-1".to_owned(),
+                last_cursor: 3,
+                prepared_hash: Some("sha256:abc".to_owned()),
+                created_at: 100,
+                updated_at: 200,
+            }],
+        };
+        assert_eq!(
+            serde_json::from_value::<TurnListResult>(serde_json::to_value(&list_result).unwrap())
+                .unwrap(),
+            list_result
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert("OPENCODE_SERVER_PASSWORD".to_owned(), "super-secret".to_owned());
+        let proc_ensure = ProcEnsureParams {
+            process_id: None,
+            adapter_id: "opencode-server".to_owned(),
+            owner: "owner-1".to_owned(),
+            connection_id: "conn-1".to_owned(),
+            request_id: Some("req-1".to_owned()),
+            turn_id: Some("t-1".to_owned()),
+            command: "opencode".to_owned(),
+            args: vec!["serve".to_owned()],
+            cwd: "/tmp/ws".to_owned(),
+            env,
+            kind: "http".to_owned(),
+            port_min: Some(42_000),
+            port_max: Some(42_100),
+            http_headers: None,
+        };
+        let proc_debug = format!("{proc_ensure:?}");
+        assert!(!proc_debug.contains("super-secret"));
+        assert!(proc_debug.contains("OPENCODE_SERVER_PASSWORD"));
+        assert_eq!(
+            serde_json::from_value::<ProcEnsureParams>(serde_json::to_value(&proc_ensure).unwrap())
+                .unwrap(),
+            proc_ensure
+        );
+
+        let query_result = ProcQueryResult {
+            found: true,
+            process: Some(ProcRecordView {
+                process_id: "proc-1".to_owned(),
+                turn_id: "t-1".to_owned(),
+                pid: 1234,
+                pgid: 1234,
+                boot_id: "boot-1".to_owned(),
+                started_at: 1000,
+                status: "running".to_owned(),
+                adapter_id: Some("opencode-server".to_owned()),
+                owner: Some("owner-1".to_owned()),
+                connection_id: Some("conn-1".to_owned()),
+                kind: Some("http".to_owned()),
+                loopback_url: Some("http://127.0.0.1:42000".to_owned()),
+                stdio_path: None,
+            }),
+        };
+        assert_eq!(
+            serde_json::from_value::<ProcQueryResult>(
+                serde_json::to_value(&query_result).unwrap()
+            )
+            .unwrap(),
+            query_result
+        );
     }
 }

@@ -611,7 +611,24 @@ fn event_tuples(events: &[Value]) -> Vec<(u64, String, String, String, String)> 
 // Unix socket JSON-RPC client (daemon mode)
 // ---------------------------------------------------------------------------
 
-fn socket_call(socket: &Path, method: &str, params: Option<Value>, id: u64) -> Value {
+fn read_socket_auth(socket: &Path) -> (String, String) {
+    let ident_path = socket
+        .parent()
+        .expect("socket parent")
+        .join("identity.json");
+    let ident: Value = serde_json::from_slice(&fs::read(&ident_path).unwrap_or_else(|e| {
+        panic!("failed to read {}: {e}", ident_path.display())
+    }))
+    .expect("parse identity.json");
+    let token = ident["token"].as_str().expect("identity.token").to_owned();
+    let workspace_key = ident["workspaceKey"]
+        .as_str()
+        .expect("identity.workspaceKey")
+        .to_owned();
+    (token, workspace_key)
+}
+
+fn socket_call_raw(socket: &Path, request: Value) -> Value {
     let mut stream = UnixStream::connect(socket).unwrap_or_else(|error| {
         panic!(
             "failed to connect to daemon socket {}: {error}",
@@ -624,14 +641,6 @@ fn socket_call(socket: &Path, method: &str, params: Option<Value>, id: u64) -> V
     stream
         .set_write_timeout(Some(TIMEOUT))
         .expect("set write timeout");
-
-    let mut request = json!({"jsonrpc": "2.0", "id": id, "method": method});
-    if let Some(params) = params {
-        request
-            .as_object_mut()
-            .expect("request object")
-            .insert("params".to_owned(), params);
-    }
     stream
         .write_all(
             serde_json::to_string(&request)
@@ -640,18 +649,32 @@ fn socket_call(socket: &Path, method: &str, params: Option<Value>, id: u64) -> V
         )
         .and_then(|()| stream.write_all(b"\n"))
         .and_then(|()| stream.flush())
-        .unwrap_or_else(|error| panic!("failed writing {method} to daemon socket: {error}"));
+        .unwrap_or_else(|error| panic!("failed writing to daemon socket: {error}"));
 
     let mut line = String::new();
     BufReader::new(stream)
         .read_line(&mut line)
-        .unwrap_or_else(|error| panic!("failed reading {method} response: {error}"));
-    assert!(
-        !line.trim().is_empty(),
-        "daemon returned an empty response to {method}"
-    );
-    let response = validate_jsonrpc_line(&line)
-        .unwrap_or_else(|error| panic!("daemon socket {method}: {error}"));
+        .unwrap_or_else(|error| panic!("failed reading response: {error}"));
+    assert!(!line.trim().is_empty(), "daemon returned an empty response");
+    validate_jsonrpc_line(&line).unwrap_or_else(|error| panic!("daemon socket: {error}"))
+}
+
+fn socket_call(socket: &Path, method: &str, params: Option<Value>, id: u64) -> Value {
+    let (token, workspace_key) = read_socket_auth(socket);
+    let mut request = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "token": token,
+        "workspaceKey": workspace_key,
+    });
+    if let Some(params) = params {
+        request
+            .as_object_mut()
+            .expect("request object")
+            .insert("params".to_owned(), params);
+    }
+    let response = socket_call_raw(socket, request);
     assert_eq!(
         response.get("id"),
         Some(&json!(id)),
@@ -738,8 +761,13 @@ impl DaemonChild {
     /// Block until the daemon has bound its socket (or fail fast if it exited).
     fn wait_ready(&mut self, socket: &Path) {
         let deadline = Instant::now() + Duration::from_secs(15);
+        let ident_path = socket
+            .parent()
+            .expect("socket parent")
+            .join("identity.json");
         loop {
             if socket.exists()
+                && ident_path.exists()
                 && let Ok(stream) = UnixStream::connect(socket)
             {
                 drop(stream);
@@ -976,35 +1004,84 @@ fn daemon_start_status_rpc_and_stop() {
     ]);
     let status = parse_single_json_stdout(&status_output, "daemon status");
     let identity = &status["identity"];
+    assert_eq!(identity["schemaVersion"], json!(2));
+    assert_eq!(identity["workspaceKey"], json!("default"));
     assert_eq!(identity["pid"], json!(daemon.pid));
     assert_same_path(
-        &identity["socket"],
+        &identity["socketPath"],
         &socket,
-        "daemon status identity.socket",
+        "daemon status identity.socketPath",
     );
     assert_same_path(
-        &identity["state_dir"],
+        &identity["stateDir"],
         &daemon_state,
-        "daemon status identity.state_dir",
+        "daemon status identity.stateDir",
     );
-    assert_eq!(identity["socket"], json!(socket_arg));
-    let boot_id = identity["boot_id"].as_str().expect("boot_id").to_owned();
+    assert_eq!(identity["socketPath"], json!(socket_arg));
+    let token = identity["token"].as_str().expect("token").to_owned();
+    assert_eq!(token.len(), 64);
+    assert!(!identity["runtimeVersion"].as_str().unwrap_or("").is_empty());
+    assert!(!identity["runtimeBuild"].as_str().unwrap_or("").is_empty());
+    let boot_id = identity["bootId"].as_str().expect("bootId").to_owned();
     assert_eq!(status["response"]["jsonrpc"], json!("2.0"));
     assert_eq!(status["response"]["id"], json!("status"));
     assert_eq!(status["response"]["result"]["ok"], json!(true));
     assert_eq!(status["response"]["result"]["boot_id"], json!(boot_id));
 
-    // identity.json on disk agrees with the status output.
+    // identity.json on disk agrees with the status output and has 0700/0600 permissions.
+    let runtime_dir = daemon_state.join("runtime");
+    let identity_path = runtime_dir.join("identity.json");
+    assert_eq!(fs::metadata(&runtime_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&identity_path).unwrap().permissions().mode() & 0o777, 0o600);
     let identity_on_disk: Value =
-        serde_json::from_slice(&fs::read(daemon_state.join("runtime/identity.json")).unwrap())
-            .expect("identity.json");
+        serde_json::from_slice(&fs::read(&identity_path).unwrap()).expect("identity.json");
+    assert_eq!(identity_on_disk["schemaVersion"], json!(2));
     assert_eq!(identity_on_disk["pid"], json!(daemon.pid));
-    assert_eq!(identity_on_disk["boot_id"], json!(boot_id));
+    assert_eq!(identity_on_disk["bootId"], json!(boot_id));
+
+    // --- Auth enforcement: wrong token (-32001) & wrong workspaceKey (-32002) ---
+    let unauth = socket_call_raw(
+        &socket,
+        json!({"jsonrpc": "2.0", "id": 900, "method": "runtime.ping"}),
+    );
+    assert_eq!(unauth["error"]["code"], json!(-32001));
+    let wrong_ws = socket_call_raw(
+        &socket,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "runtime.ping",
+            "token": token,
+            "workspaceKey": "other-workspace",
+        }),
+    );
+    assert_eq!(wrong_ws["error"]["code"], json!(-32002));
 
     // --- JSON-RPC over the Unix socket ------------------------------------
     let ping = socket_call(&socket, "runtime.ping", None, 1);
     assert_eq!(result_of(&ping)["ok"], json!(true));
     assert_eq!(result_of(&ping)["boot_id"], json!(boot_id));
+
+    // --- turn.adopt / turn.list / turn.drain ------------------------------
+    let adopt_a = socket_call(
+        &socket,
+        "turn.adopt",
+        Some(json!({"turn_id": "adopt-t1", "owner_id": "host-a", "ttl_ms": 60_000})),
+        902,
+    );
+    assert_eq!(result_of(&adopt_a)["adopted"], json!(true));
+    let adopt_b = socket_call(
+        &socket,
+        "turn.adopt",
+        Some(json!({"turn_id": "adopt-t1", "owner_id": "host-b", "ttl_ms": 60_000})),
+        903,
+    );
+    assert_eq!(result_of(&adopt_b)["adopted"], json!(false));
+    assert_eq!(result_of(&adopt_b)["owner_id"], json!("host-a"));
+    let drain_idle = socket_call(&socket, "turn.drain", Some(json!({"timeout_ms": 500})), 904);
+    assert_eq!(result_of(&drain_idle)["drained"], json!(true));
+    let list_res = socket_call(&socket, "turn.list", Some(json!({})), 905);
+    assert!(result_of(&list_res)["turns"].is_array());
 
     let daemon_run = socket_call(
         &socket,

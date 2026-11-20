@@ -98,6 +98,127 @@ fn prepare_creates_full_layout_with_executable_wrapper() {
             .mode();
         assert_eq!(mode & 0o777, 0o755, "wrapper must be 0755, got {mode:o}");
     }
+
+    // ---- .woohaa3/bin/woohaa3-canvas.cmd：Windows batch wrapper 同步落盘 ----
+    assert_eq!(
+        prepared.canvas_cmd_wrapper_path,
+        canvas_root.join(".woohaa3/bin/woohaa3-canvas.cmd")
+    );
+    assert_eq!(
+        prepared.layout.canvas_cmd_wrapper_path(),
+        prepared.canvas_cmd_wrapper_path
+    );
+    let cmd_wrapper = fs::read_to_string(&prepared.canvas_cmd_wrapper_path).unwrap();
+    assert!(cmd_wrapper.starts_with("@echo off\r\n"), "{cmd_wrapper}");
+    assert!(cmd_wrapper.contains("setlocal\r\n"), "{cmd_wrapper}");
+    assert!(
+        cmd_wrapper.contains(&format!(
+            "set \"WOOHAA3_WORKSPACE_ROOT={}\"\r\n",
+            canvas_root.display()
+        )),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains(&format!(
+            "set \"WOOHAA3_MANIFEST={}\"\r\n",
+            prepared.manifest_path.display()
+        )),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains("set \"WOOHAA3_TURN_SOCKET=/tmp/woohaa3/turn-1.sock\"\r\n"),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains("set \"WOOHAA3_OWNER=acct_1\"\r\n"),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains("set \"WOOHAA3_CANVAS_ID=cv_1\"\r\n"),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains("set \"WOOHAA3_RUN_KEY=run-1\"\r\n"),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains("set \"WOOHAA3_REQUEST_ID=req-1\"\r\n"),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains("set \"WOOHAA3_GENERATION=7\"\r\n"),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains("set \"WOOHAA3_PREPARED_HASH=sha256:deadbeef\"\r\n"),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains("set \"WOOHAA3_TOOL_SCOPE=canvas.read:canvas.write:drafts\"\r\n"),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.ends_with("\"woohaa3-cli\" canvas %*\r\n"),
+        "{cmd_wrapper}"
+    );
+}
+
+#[test]
+fn prepare_writes_windows_cmd_wrapper_with_pinned_cli_bin_and_escaping() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = CanvasWorkspaceManager::new(dir.path());
+    let prepared = manager
+        .prepare_run_workspace(
+            spec()
+                .with_turn_socket(r"\\.\pipe\woohaa3-%TEMP%-turn")
+                .with_cli_bin(r"C:\Program Files\Woohaa3\woohaa3-cli.exe"),
+        )
+        .unwrap();
+
+    let cmd_wrapper = fs::read_to_string(&prepared.canvas_cmd_wrapper_path).unwrap();
+    assert!(cmd_wrapper.starts_with("@echo off\r\n"));
+    assert!(cmd_wrapper.contains("setlocal\r\n"));
+    assert!(
+        cmd_wrapper.contains(r#"set "WOOHAA3_TURN_SOCKET=\\.\pipe\woohaa3-%%TEMP%%-turn""#),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains(&format!(
+            "set \"WOOHAA3_WORKSPACE_ROOT={}\"\r\n",
+            prepared.canvas_root().display()
+        )),
+        "{cmd_wrapper}"
+    );
+    assert!(
+        cmd_wrapper.contains(&format!(
+            "set \"WOOHAA3_MANIFEST={}\"\r\n",
+            prepared.manifest_path.display()
+        )),
+        "{cmd_wrapper}"
+    );
+    assert!(cmd_wrapper.contains("set \"WOOHAA3_OWNER=acct_1\"\r\n"));
+    assert!(cmd_wrapper.contains("set \"WOOHAA3_CANVAS_ID=cv_1\"\r\n"));
+    assert!(cmd_wrapper.contains("set \"WOOHAA3_RUN_KEY=run-1\"\r\n"));
+    assert!(cmd_wrapper.contains("set \"WOOHAA3_REQUEST_ID=req-1\"\r\n"));
+    assert!(cmd_wrapper.contains("set \"WOOHAA3_GENERATION=7\"\r\n"));
+    assert!(cmd_wrapper.contains("set \"WOOHAA3_PREPARED_HASH=sha256:deadbeef\"\r\n"));
+    assert!(cmd_wrapper.contains("set \"WOOHAA3_TOOL_SCOPE=canvas.read:canvas.write:drafts\"\r\n"));
+    assert!(
+        cmd_wrapper.ends_with("\"C:\\Program Files\\Woohaa3\\woohaa3-cli.exe\" canvas %*\r\n"),
+        "{cmd_wrapper}"
+    );
+    assert!(!cmd_wrapper.contains("\"woohaa3-cli\" canvas %*"));
+
+    // Unix wrapper 仍保持 0755 可执行。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&prepared.canvas_bin_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
 }
 
 #[test]

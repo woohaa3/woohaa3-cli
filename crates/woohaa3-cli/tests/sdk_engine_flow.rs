@@ -379,11 +379,25 @@ fn group_alive(pgid: i32) -> bool {
 }
 
 async fn socket_rpc(socket: &Path, method: &str, params: Value) -> Value {
+    let ident_path = socket
+        .parent()
+        .expect("socket parent")
+        .join("identity.json");
+    let ident: Value = serde_json::from_slice(&fs::read(&ident_path).unwrap_or_else(|e| {
+        panic!("read {}: {e}", ident_path.display())
+    }))
+    .expect("parse identity.json");
+    let token = ident["token"].as_str().expect("identity.token");
+    let workspace_key = ident["workspaceKey"]
+        .as_str()
+        .expect("identity.workspaceKey");
     let request = json!({
         "jsonrpc": "2.0",
         "id": method,
         "method": method,
         "params": params,
+        "token": token,
+        "workspaceKey": workspace_key,
     });
     let payload = serde_json::to_string(&request).expect("serialize rpc");
     let socket = socket.to_path_buf();
@@ -445,8 +459,15 @@ impl DaemonChild {
 
     fn wait_ready(&mut self, socket: &Path) {
         let deadline = Instant::now() + Duration::from_secs(20);
+        let ident_path = socket
+            .parent()
+            .expect("socket parent")
+            .join("identity.json");
         loop {
-            if socket.exists() && std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            if socket.exists()
+                && ident_path.exists()
+                && std::os::unix::net::UnixStream::connect(socket).is_ok()
+            {
                 return;
             }
             if let Some(status) = self.child.try_wait().expect("try_wait daemon") {
@@ -774,7 +795,7 @@ async fn daemon_auto_forward_idempotency_and_cancel_kills_process_group() {
         &fs::read(env.state.join("runtime/identity.json")).expect("identity.json"),
     )
     .expect("identity json");
-    assert_eq!(body["turn"]["boot_id"], identity["boot_id"]);
+    assert_eq!(body["turn"]["boot_id"], identity["bootId"]);
     assert_redacted(&body, &secret);
     let downloads = env.registry.get_count();
     assert!(downloads >= 1);
