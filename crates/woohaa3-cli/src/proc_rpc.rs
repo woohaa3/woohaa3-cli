@@ -11,17 +11,23 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock as AsyncRwLock;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, RwLock as AsyncRwLock};
+
+use crate::ipc::{
+    cleanup_stale_endpoint, endpoint_display, IpcEndpoint, IpcListener, MAX_UNIX_SOCKET_PATH_BYTES,
+};
 
 use woohaa3_kernel::{now_ms, ProcessRecord, StateStore};
 use woohaa3_proc::{
@@ -54,6 +60,59 @@ pub struct ProcEvent {
     pub timestamp: u64,
 }
 
+struct StdioBridge {
+    endpoint: IpcEndpoint,
+    active_tx: StdMutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    pending_out: StdMutex<VecDeque<Vec<u8>>>,
+    accept_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl StdioBridge {
+    fn push_stdout(&self, line_bytes: Vec<u8>) {
+        let mut active = self.active_tx.lock().unwrap();
+        if let Some(tx) = active.as_ref() {
+            if tx.send(line_bytes.clone()).is_ok() {
+                return;
+            }
+            *active = None;
+        }
+        let mut pending = self.pending_out.lock().unwrap();
+        pending.push_back(line_bytes);
+        while pending.len() > 2000 {
+            pending.pop_front();
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Some(handle) = self.accept_task.lock().unwrap().take() {
+            handle.abort();
+        }
+        *self.active_tx.lock().unwrap() = None;
+        let _ = cleanup_stale_endpoint(&self.endpoint);
+    }
+}
+
+fn resolve_stdio_endpoint(stdio_dir: &std::path::Path, process_id: &str) -> IpcEndpoint {
+    let mut hasher = Sha256::new();
+    hasher.update(process_id.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    let short = &hex[..16];
+    #[cfg(windows)]
+    {
+        let _ = stdio_dir;
+        IpcEndpoint::NamedPipe(format!(r"\\.\pipe\woohaa3-stdio-{short}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let primary = stdio_dir.join(format!("{short}.sock"));
+        if primary.to_string_lossy().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+            IpcEndpoint::UnixSocket(primary)
+        } else {
+            IpcEndpoint::UnixSocket(std::env::temp_dir().join(format!("wh3-io-{short}.sock")))
+        }
+    }
+}
+
 /// 内存受管进程状态。
 struct ManagedProcessState {
     process_id: String,
@@ -67,6 +126,7 @@ struct ManagedProcessState {
     kind: String,
     loopback_url: Option<String>,
     stdio_path: Option<String>,
+    stdio_bridge: Option<Arc<StdioBridge>>,
     events: RwLock<VecDeque<ProcEvent>>,
     cursor_seq: AtomicU64,
 }
@@ -96,15 +156,28 @@ impl ManagedProcessState {
 pub struct ProcSupervisor {
     state_store: StateStore,
     boot_id: String,
+    stdio_dir: PathBuf,
     processes: AsyncRwLock<HashMap<String, Arc<ManagedProcessState>>>,
 }
 
 impl ProcSupervisor {
     /// 创建新的进程监管器。
     pub fn new(state_store: StateStore, boot_id: impl Into<String>) -> Self {
+        let boot_id = boot_id.into();
+        let stdio_dir = std::env::temp_dir().join(format!("woohaa3-stdio-{boot_id}"));
+        Self::with_stdio_dir(state_store, boot_id, stdio_dir)
+    }
+
+    /// 使用显式 stdio 端点目录创建进程监管器。
+    pub fn with_stdio_dir(
+        state_store: StateStore,
+        boot_id: impl Into<String>,
+        stdio_dir: PathBuf,
+    ) -> Self {
         Self {
             state_store,
             boot_id: boot_id.into(),
+            stdio_dir,
             processes: AsyncRwLock::new(HashMap::new()),
         }
     }
@@ -137,6 +210,9 @@ impl ProcSupervisor {
                     proc.identity.pgid,
                     Duration::from_millis(DEFAULT_GRACE_MS),
                 );
+                if let Some(bridge) = proc.stdio_bridge.as_ref() {
+                    bridge.shutdown();
+                }
                 *proc.status.write().unwrap() = "stopped".to_string();
                 let _ = self
                     .state_store
@@ -208,11 +284,20 @@ impl ProcSupervisor {
             final_env.insert("PORT".to_string(), port_str.clone());
             final_env.insert("HOST".to_string(), "127.0.0.1".to_string());
 
-            // 替换 args 与 env 中的 {port} 模板
+            // 替换 args 与 env 中的 {port} 模板；未出现模板且未显式传 --port 时追加 `--port <port>`（对齐 opencode/codebuddy）
+            let mut substituted_port_arg = false;
             for arg in &mut final_args {
                 if arg.contains("{port}") {
                     *arg = arg.replace("{port}", &port_str);
+                    substituted_port_arg = true;
                 }
+            }
+            let has_port_flag = final_args
+                .iter()
+                .any(|a| a == "--port" || a.starts_with("--port="));
+            if !substituted_port_arg && !has_port_flag {
+                final_args.push("--port".to_string());
+                final_args.push(port_str.clone());
             }
             for val in final_env.values_mut() {
                 if val.contains("{port}") {
@@ -222,6 +307,7 @@ impl ProcSupervisor {
         }
 
         // 3. 构建并启动子进程（独立进程组 / Windows Job Object）
+        let is_stdio = ensure_params.kind.eq_ignore_ascii_case("stdio");
         let mut cmd = Command::new(&ensure_params.command);
         cmd.args(&final_args);
         cmd.envs(&final_env);
@@ -230,7 +316,11 @@ impl ProcSupervisor {
         }
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
-        cmd.stdin(std::process::Stdio::null());
+        cmd.stdin(if is_stdio {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        });
 
         let (mut child, identity) = spawn_isolated(&mut cmd, &self.boot_id)
             .map_err(|e| (-32000, format!("failed to spawn isolated process: {e}")))?;
@@ -239,6 +329,75 @@ impl ProcSupervisor {
         let turn_id = ensure_params.turn_id.unwrap_or_default();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let child_stdin = child.stdin.take();
+
+        // 3b. Stdio 模式：绑定本地 IPC 端点并桥接 stdin/stdout
+        let (stdio_path, stdio_bridge) = if is_stdio {
+            let endpoint = resolve_stdio_endpoint(&self.stdio_dir, &process_id);
+            let _ = cleanup_stale_endpoint(&endpoint);
+            let listener = IpcListener::bind(&endpoint)
+                .map_err(|e| (-32000, format!("failed to bind stdio endpoint: {e}")))?;
+            let bridge = Arc::new(StdioBridge {
+                endpoint: endpoint.clone(),
+                active_tx: StdMutex::new(None),
+                pending_out: StdMutex::new(VecDeque::new()),
+                accept_task: StdMutex::new(None),
+            });
+            let stdin_shared = Arc::new(StdMutex::new(child_stdin));
+            let bridge_accept = Arc::clone(&bridge);
+            let handle = tokio::spawn(async move {
+                while let Ok(stream) = listener.accept().await {
+                    let (mut reader, mut writer) = tokio::io::split(stream);
+                    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                    let initial_chunks: Vec<Vec<u8>> = {
+                        let mut active = bridge_accept.active_tx.lock().unwrap();
+                        *active = Some(tx);
+                        let mut pending = bridge_accept.pending_out.lock().unwrap();
+                        pending.drain(..).collect()
+                    };
+                    let writer_task = tokio::spawn(async move {
+                        for chunk in initial_chunks {
+                            if writer.write_all(&chunk).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = writer.flush().await;
+                        while let Some(chunk) = rx.recv().await {
+                            if writer.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                            let _ = writer.flush().await;
+                        }
+                    });
+                    let stdin_for_conn = Arc::clone(&stdin_shared);
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match reader.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let data = &buf[..n];
+                                let write_ok = {
+                                    let mut guard = stdin_for_conn.lock().unwrap();
+                                    if let Some(st) = guard.as_mut() {
+                                        st.write_all(data).and_then(|_| st.flush()).is_ok()
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if !write_ok {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    writer_task.abort();
+                }
+            });
+            *bridge.accept_task.lock().unwrap() = Some(handle);
+            (Some(endpoint_display(&endpoint)), Some(bridge))
+        } else {
+            (None, None)
+        };
 
         let state = Arc::new(ManagedProcessState {
             process_id: process_id.clone(),
@@ -251,7 +410,8 @@ impl ProcSupervisor {
             connection_id: Some(ensure_params.connection_id),
             kind: ensure_params.kind,
             loopback_url,
-            stdio_path: None,
+            stdio_path,
+            stdio_bridge,
             events: RwLock::new(VecDeque::new()),
             cursor_seq: AtomicU64::new(0),
         });
@@ -265,6 +425,11 @@ impl ProcSupervisor {
                 .spawn(move || {
                     let reader = std::io::BufReader::new(out);
                     for line in reader.lines().map_while(Result::ok) {
+                        if let Some(bridge) = state_clone.stdio_bridge.as_ref() {
+                            let mut bytes = line.as_bytes().to_vec();
+                            bytes.push(b'\n');
+                            bridge.push_stdout(bytes);
+                        }
                         let cur = state_clone.cursor_seq.fetch_add(1, Ordering::SeqCst) + 1;
                         let mut ev = state_clone.events.write().unwrap();
                         ev.push_back(ProcEvent {
@@ -374,6 +539,9 @@ impl ProcSupervisor {
         if let Some(entry) = managed_opt {
             let pgid = entry.identity.pgid;
             let _ = terminate_process_group(pgid, Duration::from_millis(grace_ms));
+            if let Some(bridge) = entry.stdio_bridge.as_ref() {
+                bridge.shutdown();
+            }
             *entry.status.write().unwrap() = "stopped".to_string();
 
             let cur = entry.cursor_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -431,6 +599,9 @@ impl ProcSupervisor {
                     entry.identity.pgid,
                     Duration::from_millis(grace_ms),
                 );
+                if let Some(bridge) = entry.stdio_bridge.as_ref() {
+                    bridge.shutdown();
+                }
                 *entry.status.write().unwrap() = "stopped".to_string();
 
                 let cur = entry.cursor_seq.fetch_add(1, Ordering::SeqCst) + 1;

@@ -403,9 +403,10 @@ impl AppState {
             .state_store()
             .ok_or_else(|| "kernel state store unavailable".to_owned())?
             .clone();
-        let procs = Arc::new(proc_rpc::ProcSupervisor::new(
+        let procs = Arc::new(proc_rpc::ProcSupervisor::with_stdio_dir(
             state_store,
             kernel.boot_id.clone(),
+            a.state.join("stdio"),
         ));
         let pkg = Arc::new(pkg_rpc::PkgRpcController::new(a.state.clone(), None, None));
         let host_bridge_identity = a.host_bridge_identity.clone().or_else(|| {
