@@ -4,6 +4,7 @@ mod host_bridge;
 mod ipc;
 mod pkg_rpc;
 mod proc_rpc;
+mod terminal_rpc;
 mod workspace_rpc;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
@@ -269,6 +270,7 @@ struct AppState {
     workspaces: Option<Arc<woohaa3_workspace::service::CanvasWorkspacesService>>,
     procs: Arc<proc_rpc::ProcSupervisor>,
     pkg: Arc<pkg_rpc::PkgRpcController>,
+    terminals: Arc<terminal_rpc::TerminalManager>,
     host_bridge: Option<Arc<host_bridge::HostBridgeClient>>,
     workspace_key: String,
     auth_token: String,
@@ -409,6 +411,9 @@ impl AppState {
             a.state.join("stdio"),
         ));
         let pkg = Arc::new(pkg_rpc::PkgRpcController::new(a.state.clone(), None, None));
+        let terminals = Arc::new(
+            terminal_rpc::TerminalManager::new(a.state.clone()).with_pkg(pkg.clone()),
+        );
         let host_bridge_identity = a.host_bridge_identity.clone().or_else(|| {
             std::env::var_os("WOOHAA3_HOST_BRIDGE_IDENTITY")
                 .filter(|v| !v.is_empty())
@@ -437,6 +442,7 @@ impl AppState {
             workspaces,
             procs,
             pkg,
+            terminals,
             host_bridge,
             workspace_key: a.workspace_key.clone(),
             auth_token,
@@ -462,6 +468,7 @@ impl AppState {
         if let Some(herdr) = self.herdr.lock().await.take() {
             let _ = herdr.shutdown().await;
         }
+        self.terminals.shutdown().await;
         self.providers.shutdown_all().await;
         self.shutdown.notify_waiters();
     }
@@ -592,6 +599,18 @@ async fn route(s: Arc<AppState>, req: JsonRpcRequest, require_auth: bool) -> Jso
             };
         }
         m if m.starts_with("proc.") => proc_rpc::dispatch_proc_rpc(&s.procs, m, &q).await,
+        m if m.starts_with("terminal.") => {
+            return match terminal_rpc::dispatch_terminal_rpc(&s.terminals, m, &q).await {
+                Ok(v) => good(id, v),
+                Err((c, msg, data)) => {
+                    let mut rpc_err = JsonRpcError::new(RpcErrorCode(c), msg);
+                    if let Some(d) = data {
+                        rpc_err = rpc_err.with_data(d);
+                    }
+                    JsonRpcResponse::failure(id, rpc_err)
+                }
+            };
+        }
         "canvas.context" | "canvas.resource" | "canvas.operation" => {
             let lease_id = q
                 .get("leaseId")

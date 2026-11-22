@@ -11,6 +11,7 @@
 | [`workspace-v1.md`](./workspace-v1.md) | 19 个 `workspace.*` RPC 的完整契约 |
 | [`host-bridge-v1.md`](./host-bridge-v1.md) | daemon → 宿主的反向回调协议 |
 | [`provider-v1.md`](./provider-v1.md) | `woohaa3-provider-v1` 插件发现与 stdio 协议 |
+| [`terminal-v1.md`](./terminal-v1.md) | `terminal.*` 嵌入式 Herdr 终端与 `pkg.catalogProbe` 协议 |
 
 本文档描述的是 **v1**。破坏性变更必须提升 major（`rpc-v2.md`），新增方法 / 新增可选字段属于
 向后兼容变更，可直接在 v1 内演进；实现必须对未知字段宽容（不使用 `deny_unknown_fields`）。

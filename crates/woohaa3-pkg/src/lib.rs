@@ -1,5 +1,20 @@
 //! Lockfile-driven npm runtime package installer.
 
+pub mod catalog;
+pub mod launcher;
+
+pub use catalog::{
+    BUILTIN_CATALOG_TOOL_IDS, CatalogInstallStatus, CatalogProbeContext, CatalogToolProbe,
+    managed_engine_id, probe_agent_catalog, probe_agent_catalog_with_context,
+    probe_catalog_tool_with_context,
+};
+pub use launcher::{
+    HERDR_OSC7501_ENV, LaunchError, MCP_BEARER_ENV, MCP_NAME_ENV, MCP_URL_ENV,
+    PROVIDER_API_KEY_ENV, TerminalLaunchPlan, TerminalLaunchSpec, TerminalMcpSpec,
+    TerminalProviderInjection, build_terminal_launch_plan, cleanup_isolation_dir,
+    recommended_tool_for_wire_api,
+};
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
 use reqwest::{Client, StatusCode};

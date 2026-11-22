@@ -1,4 +1,4 @@
-//! `pkg.*` 8 个 JSON-RPC 方法的完整控制面与分发层。
+//! `pkg.*` 9 个 JSON-RPC 方法的完整控制面与分发层。
 //!
 //! 支持的 RPC：
 //! - `pkg.list`：列出所有已声明/已知引擎的状态 + 安装进度摘要
@@ -9,6 +9,7 @@
 //! - `pkg.verify`：校验已安装引擎完整性与可执行性
 //! - `pkg.remove`：先取消在途安装，再删除受管目录
 //! - `pkg.probeLocal`：单引擎或全量引擎的本机探活，返回来源、版本与 dsh 的 nodeBin
+//! - `pkg.catalogProbe`：6 大内置 Agent CLI 工具目录与本机登录态聚合探测
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,11 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use woohaa3_pkg::{
-    NodeConfig, PackageManager, PackageStoreConfig, RegistryConfig, RuntimeNpmLock,
-    resolve_lock_path,
+    BUILTIN_CATALOG_TOOL_IDS, CatalogInstallStatus, NodeConfig, PackageManager, PackageStoreConfig,
+    RegistryConfig, RuntimeNpmLock, managed_engine_id, probe_agent_catalog, resolve_lock_path,
 };
 
-/// 全部 8 个 `pkg.*` RPC 方法名
+/// 全部 9 个 `pkg.*` RPC 方法名
 pub const PKG_RPC_METHODS: &[&str] = &[
     "pkg.list",
     "pkg.status",
@@ -34,6 +35,7 @@ pub const PKG_RPC_METHODS: &[&str] = &[
     "pkg.verify",
     "pkg.remove",
     "pkg.probeLocal",
+    "pkg.catalogProbe",
 ];
 
 /// 判定是否属于 `pkg.*` RPC 方法
@@ -197,7 +199,7 @@ impl PkgRpcController {
     }
 }
 
-/// 分发全部 8 个 `pkg.*` RPC
+/// 分发全部 9 个 `pkg.*` RPC
 pub async fn dispatch_pkg_rpc(
     ctrl: &Arc<PkgRpcController>,
     method: &str,
@@ -212,6 +214,7 @@ pub async fn dispatch_pkg_rpc(
         "pkg.verify" => pkg_verify(ctrl, params).await,
         "pkg.remove" => pkg_remove(ctrl, params).await,
         "pkg.probeLocal" => pkg_probe_local(ctrl, params).await,
+        "pkg.catalogProbe" => pkg_catalog_probe(ctrl, params).await,
         _ => Err((-32601, format!("method not found: {method}"))),
     }
 }
@@ -780,6 +783,45 @@ async fn pkg_probe_local(
     }))
 }
 
+/// 9. `pkg.catalogProbe`：6 大内置 Agent CLI 工具目录与本机登录态聚合探测
+pub async fn pkg_catalog_probe(
+    ctrl: &Arc<PkgRpcController>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let explicit_lock = optional_str(params, "lock_path")
+        .or_else(|| optional_str(params, "lockPath"))
+        .map(Path::new);
+    let explicit_pkg = optional_str(params, "pkg_dir")
+        .or_else(|| optional_str(params, "pkgDir"))
+        .map(Path::new);
+
+    let manager = ctrl
+        .open_package_manager_lenient(explicit_lock, explicit_pkg)
+        .map_err(internal)?;
+
+    let mut install_overrides: HashMap<String, CatalogInstallStatus> = HashMap::new();
+    for tool_id in BUILTIN_CATALOG_TOOL_IDS {
+        let inflight = ctrl.get_inflight_snapshot(tool_id).or_else(|| {
+            managed_engine_id(tool_id).and_then(|engine_id| ctrl.get_inflight_snapshot(engine_id))
+        });
+        if let Some(inf) = inflight {
+            install_overrides.insert(
+                (*tool_id).to_string(),
+                CatalogInstallStatus {
+                    install_state: "installing".to_string(),
+                    install_progress: Some(inf.percent),
+                    install_error: None,
+                },
+            );
+        }
+    }
+
+    let tools = probe_agent_catalog(Some(&manager), &install_overrides);
+    Ok(json!({
+        "tools": tools,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1039,112 @@ mod tests {
         assert_eq!(cancel_res["cancelled"], true);
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pkg_catalog_probe_returns_all_six_tools_and_inflight_state() {
+        assert!(is_pkg_rpc_method("pkg.catalogProbe"));
+
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        // Install a mock managed `codex` entry in packages dir + lockfile.
+        let key = platform_key();
+        let packages_dir = state_dir.join("packages");
+        let codex_dir = packages_dir.join("engines/codex/0.161.0").join(&key);
+        let codex_bin = codex_dir.join("bin/codex");
+        fs::create_dir_all(codex_bin.parent().unwrap()).unwrap();
+        fs::write(&codex_bin, "#!/bin/sh\necho 0.161.0\n").unwrap();
+        fs::write(
+            codex_dir.join("ready.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 1,
+                "entry": codex_bin.to_string_lossy(),
+                "version": "0.161.0",
+                "kind": "executable",
+                "platform": key,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let lock_file = state_dir.join("runtime-npm-lock.json");
+        fs::write(
+            &lock_file,
+            serde_json::to_vec_pretty(&json!({
+                "schemaVersion": 1,
+                "registry": { "default": "https://registry.npmjs.org/" },
+                "node": { "version": "24.0.0" },
+                "platforms": [key],
+                "engines": {
+                    "codex": {
+                        "id": "codex",
+                        "engine": "codex",
+                        "package": "@openai/codex",
+                        "version": "0.161.0",
+                        "kind": "executable",
+                        "entry": { "file": "bin/codex" },
+                        "platforms": {},
+                        "packages": {}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ctrl = Arc::new(PkgRpcController::new(
+            state_dir.clone(),
+            Some(lock_file),
+            Some(packages_dir),
+        ));
+
+        // Simulate an inflight install for engine "dsh" (should surface on "dsh-tui").
+        {
+            let (tx, _rx) = broadcast::channel(1);
+            ctrl.inflight.lock().unwrap().insert(
+                "dsh".to_string(),
+                Arc::new(Mutex::new(InflightInstall {
+                    id: "dsh".to_string(),
+                    stage: "downloading".to_string(),
+                    percent: 65,
+                    message: "Downloading".to_string(),
+                    received: 13,
+                    total: 20,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    started_at: Instant::now(),
+                    done_sender: tx,
+                })),
+            );
+        }
+
+        let res = dispatch_pkg_rpc(&ctrl, "pkg.catalogProbe", &json!({}))
+            .await
+            .unwrap();
+        let tools = res["tools"].as_array().expect("tools array expected");
+        assert_eq!(tools.len(), 6);
+
+        let tool_ids: Vec<&str> = tools
+            .iter()
+            .map(|t| t["toolId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tool_ids,
+            vec!["codex", "claude", "agy", "opencode", "codebuddy", "dsh-tui"]
+        );
+
+        let codex = &tools[0];
+        assert_eq!(codex["binarySource"], "managed");
+        assert_eq!(codex["version"], "0.161.0");
+        assert_eq!(codex["installState"], "installed");
+        assert_eq!(codex["installable"], true);
+        assert_eq!(codex["supportsProviderInjection"], true);
+        assert!(codex.get("authDetected").and_then(Value::as_bool).is_some());
+
+        let dsh_tui = &tools[5];
+        assert_eq!(dsh_tui["toolId"], "dsh-tui");
+        assert_eq!(dsh_tui["installState"], "installing");
+        assert_eq!(dsh_tui["installProgress"], 65);
     }
 }

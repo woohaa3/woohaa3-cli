@@ -27,6 +27,7 @@ fn main() {
         println!("embedded_pty::env_injection_and_lifecycle: test");
         println!("embedded_pty::subscribe_output_streams_and_closes: test");
         println!("embedded_pty::send_input_and_cancel_session_escalates: test");
+        println!("embedded_pty::viewer_attach_first_paint_resize_raw_and_osc7501: test");
         return;
     }
 
@@ -56,6 +57,7 @@ fn main() {
         test_env_injection_and_lifecycle().await;
         test_subscribe_output_streams_and_closes().await;
         test_send_input_and_cancel_session_escalates().await;
+        test_viewer_attach_first_paint_resize_raw_and_osc7501().await;
     });
 }
 
@@ -259,6 +261,126 @@ async fn test_send_input_and_cancel_session_escalates() {
             .state,
         "finished"
     );
+
+    driver.shutdown().await.unwrap();
+}
+
+async fn test_viewer_attach_first_paint_resize_raw_and_osc7501() {
+    let root = tempdir().unwrap();
+    let driver = EmbeddedHerdrDriver::new(root.path().to_path_buf()).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("WOOHAA3_SECRET_PROBE".to_owned(), "super-secret-value-999".to_owned());
+
+    let spec = SessionSpawnSpec::new(
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            concat!(
+                "printf 'READY_ATTACH\\n'; ",
+                "IFS= read -r line; ",
+                "printf 'GOT:%s\\n' \"$line\"; ",
+                "printf '\\033]7501;state=blocked:kind=permission:title=QXBwbHk=:msg=T0s=\\033\\\\'; ",
+                "sleep 10"
+            )
+            .into(),
+        ],
+        root.path().to_path_buf(),
+        "viewer-attach",
+    );
+
+    let handle = driver
+        .start_session_with_options(spec, env, Some(96), Some(28))
+        .await
+        .unwrap();
+
+    // Verify secrets were scrubbed from herdr-core's persisted terminals.json.
+    let terminals_json = std::fs::read_to_string(driver.paths().state.join("terminals.json"))
+        .unwrap_or_default();
+    assert!(
+        !terminals_json.contains("super-secret-value-999"),
+        "secret env must never remain in terminals.json"
+    );
+
+    // Wait for initial prompt line to appear.
+    wait_for_screen_contains(&driver, &handle.id, "READY_ATTACH", Duration::from_secs(10)).await;
+
+    let detail = driver.get_session_detail(&handle.id).unwrap();
+    assert_eq!(detail.state, "live");
+    assert_eq!(detail.cols, 96);
+    assert_eq!(detail.rows, 28);
+    assert!(detail.pid.is_some());
+
+    // 1. First paint via poll_stream(include_first_paint = true).
+    let first = driver
+        .poll_stream(&handle.id, 0, true, 0)
+        .await
+        .unwrap();
+    let paint_bytes = first.first_paint.expect("first_paint bytes must be present");
+    let paint_text = String::from_utf8_lossy(&paint_bytes);
+    assert!(
+        paint_text.contains("READY_ATTACH"),
+        "first_paint should replay screen text, got: {paint_text:?}"
+    );
+    let mut cursor = first.next_cursor;
+
+    // Also verify direct first_paint().
+    let direct_paint = driver.first_paint(&handle.id).unwrap();
+    assert!(String::from_utf8_lossy(&direct_paint).contains("READY_ATTACH"));
+
+    // 2. Resize viewport and verify updated dimensions.
+    driver.resize(&handle.id, 120, 40).unwrap();
+    let resized = driver.get_session_detail(&handle.id).unwrap();
+    assert_eq!(resized.cols, 120);
+    assert_eq!(resized.rows, 40);
+
+    // 3. write_raw without implicit enter, then send enter to complete `read`.
+    driver.write_raw(&handle.id, b"hello-raw").unwrap();
+    driver.write_raw(&handle.id, b"\r").unwrap();
+
+    // 4. Long-poll incremental chunks + OSC 7501 status capture.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut streamed = Vec::new();
+    let mut saw_osc_blocked = false;
+    while Instant::now() < deadline {
+        let polled = driver.wait_raw_output(&handle.id, cursor, 500).await.unwrap();
+        cursor = polled.next_cursor;
+        for (_, chunk) in polled.chunks {
+            streamed.extend_from_slice(&chunk);
+        }
+        if let Some(status) = polled.status.as_ref()
+            && status.state == "blocked"
+            && status.kind.as_deref() == Some("permission")
+        {
+            saw_osc_blocked = true;
+        }
+        if String::from_utf8_lossy(&streamed).contains("GOT:hello-raw") && saw_osc_blocked {
+            break;
+        }
+    }
+
+    let streamed_text = String::from_utf8_lossy(&streamed);
+    assert!(
+        streamed_text.contains("GOT:hello-raw"),
+        "expected incremental raw chunks to contain GOT:hello-raw, got: {streamed_text:?}"
+    );
+    assert!(
+        saw_osc_blocked,
+        "expected OSC 7501 blocked/permission status to be captured"
+    );
+
+    let final_detail = driver.get_session_detail(&handle.id).unwrap();
+    let osc = final_detail
+        .status
+        .expect("OSC 7501 status should be populated on session detail");
+    assert_eq!(osc.state, "blocked");
+    assert_eq!(osc.kind.as_deref(), Some("permission"));
+    assert_eq!(osc.title, "Apply");
+    assert_eq!(osc.msg, "OK");
+
+    driver.kill(&handle.id).await.unwrap();
+    let after_kill = driver.get_session_detail(&handle.id).unwrap();
+    assert_eq!(after_kill.state, "finished");
 
     driver.shutdown().await.unwrap();
 }

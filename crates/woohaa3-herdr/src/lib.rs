@@ -1,23 +1,33 @@
 //! The in-process herdr-core session adapter used by woohaa3 agents.
 
 use herdr_core::api::{Call, CoreInfo};
+use herdr_core::holder_proto as proto;
 use herdr_core::paths::{HOLDER_ID, Paths, read_state, write_atomic};
 use herdr_core::platform;
 use herdr_core::runtime::Core;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 /// Default grace period used by [`EmbeddedHerdrDriver::cancel_session`] between
 /// graceful interrupt / `SIGTERM` and escalating to `kill`.
 const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// Default number of scrollback lines included in [`EmbeddedHerdrDriver::first_paint`].
+const DEFAULT_FIRST_PAINT_HISTORY: usize = 500;
+
+/// Upper bound on raw PTY output chunks buffered per terminal for incremental polling.
+const MAX_RAW_CHUNKS_PER_TERMINAL: usize = 2048;
+
+/// Upper bound on raw PTY output bytes buffered per terminal for incremental polling.
+const MAX_RAW_BYTES_PER_TERMINAL: usize = 4 * 1024 * 1024;
 
 /// Additional bytes appended by `herdr-core` when creating per-holder socket files:
 /// `<holder_socket without .sock>.<HOLDER_ID hex chars>.sock`.
@@ -65,6 +75,95 @@ pub struct SessionSummary {
     pub exit_code: Option<i32>,
 }
 
+/// Program status reported via OSC 7501 and tracked by `herdr-core`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HerdrOscStatus {
+    pub state: String,
+    pub kind: Option<String>,
+    pub progress: Option<u8>,
+    pub app: String,
+    pub title: String,
+    pub msg: String,
+    pub updated_ms: Option<u64>,
+}
+
+/// Detailed live/finished view of a herdr-core terminal for viewer attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDetail {
+    pub id: String,
+    pub name: Option<String>,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub exit_code: Option<i32>,
+    pub cols: u16,
+    pub rows: u16,
+    pub status: Option<HerdrOscStatus>,
+    pub title: String,
+    pub created_ms: u64,
+    pub finished_ms: Option<u64>,
+}
+
+/// Result of a long-poll or first-paint stream attach call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawOutputPoll {
+    pub first_paint: Option<Vec<u8>>,
+    pub chunks: Vec<(u64, Vec<u8>)>,
+    pub next_cursor: u64,
+    pub state: String,
+    pub status: Option<HerdrOscStatus>,
+    pub exit_code: Option<i32>,
+}
+
+struct RawOutputBuffer {
+    next_seq: u64,
+    chunks: VecDeque<(u64, Vec<u8>)>,
+    total_bytes: usize,
+    notify: Arc<Notify>,
+    flush_tx: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+}
+
+impl RawOutputBuffer {
+    fn new() -> Self {
+        Self {
+            next_seq: 1,
+            chunks: VecDeque::new(),
+            total_bytes: 0,
+            notify: Arc::new(Notify::new()),
+            flush_tx: None,
+        }
+    }
+
+    fn push(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.chunks.push_back((seq, bytes));
+        while self.chunks.len() > MAX_RAW_CHUNKS_PER_TERMINAL
+            || (self.total_bytes > MAX_RAW_BYTES_PER_TERMINAL && self.chunks.len() > 1)
+        {
+            if let Some((_, dropped)) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(dropped.len());
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn latest_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    fn chunks_after(&self, cursor: u64) -> Vec<(u64, Vec<u8>)> {
+        self.chunks
+            .iter()
+            .filter(|(seq, _)| *seq > cursor)
+            .cloned()
+            .collect()
+    }
+}
+
 /// Errors returned by the herdr adapter.
 #[derive(Debug, Error)]
 pub enum HerdrError {
@@ -91,6 +190,7 @@ pub struct EmbeddedHerdrDriver {
     maintenance_stop: watch::Sender<bool>,
     maintenance_started: AtomicBool,
     maintenance_tasks: Mutex<Vec<JoinHandle<()>>>,
+    raw_buffers: Arc<Mutex<HashMap<u32, RawOutputBuffer>>>,
     shut_down: AtomicBool,
 }
 
@@ -125,6 +225,7 @@ impl EmbeddedHerdrDriver {
             maintenance_stop,
             maintenance_started: AtomicBool::new(false),
             maintenance_tasks: Mutex::new(Vec::new()),
+            raw_buffers: Arc::new(Mutex::new(HashMap::new())),
             shut_down: AtomicBool::new(false),
         };
         driver.ensure_maintenance_tasks();
@@ -164,6 +265,21 @@ impl EmbeddedHerdrDriver {
         spec: SessionSpawnSpec,
         env: BTreeMap<String, String>,
     ) -> Result<SessionHandle, HerdrError> {
+        self.start_session_with_options(spec, env, None, None).await
+    }
+
+    /// Starts a terminal-backed session with explicit custom environment variables and an
+    /// optional initial viewport size (`cols`, `rows`).
+    ///
+    /// Sensitive overrides in `env` are stripped from `herdr-core`'s persisted `restart_env`
+    /// immediately after spawn so secrets never remain on disk in `terminals.json`.
+    pub async fn start_session_with_options(
+        &self,
+        spec: SessionSpawnSpec,
+        env: BTreeMap<String, String>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<SessionHandle, HerdrError> {
         let mut params = json!({
             "argv": spec.argv,
             "cwd": spec.cwd.to_string_lossy(),
@@ -174,12 +290,346 @@ impl EmbeddedHerdrDriver {
         if !spec.session_name.is_empty() {
             params["name"] = Value::String(spec.session_name);
         }
+        if cols.is_some() || rows.is_some() {
+            let initial_cols = cols.unwrap_or(100).max(1);
+            let initial_rows = rows.unwrap_or(32).max(1);
+            params["size"] = json!({
+                "cols": initial_cols,
+                "rows": initial_rows,
+            });
+        }
         let result = self.call("terminal.run", params).await?;
         let id = result
             .get("address")
             .and_then(Value::as_str)
-            .ok_or_else(|| HerdrError::Protocol("terminal.run did not return an address".into()))?;
-        Ok(SessionHandle { id: id.to_owned() })
+            .ok_or_else(|| HerdrError::Protocol("terminal.run did not return an address".into()))?
+            .to_owned();
+
+        if let Ok(term_id) = self.resolve_terminal_id(&id) {
+            // Scrub `restart_env` so ephemeral secrets passed via `env` are not retained in
+            // herdr-core's persisted `terminals.json`.
+            let needs_flush = {
+                let mut st = self.core.lock();
+                if let Some(t) = st.reg.terminals.get_mut(&term_id)
+                    && !t.restart_env.is_empty()
+                {
+                    t.restart_env.clear();
+                    self.core.save(&st);
+                    true
+                } else {
+                    false
+                }
+            };
+            if needs_flush {
+                let _ = self.core.flush_saved().await;
+            }
+            self.ensure_raw_capture(term_id);
+        }
+
+        Ok(SessionHandle { id })
+    }
+
+    /// Writes raw bytes (keystrokes, control sequences, or pasted text) directly to the PTY
+    /// without appending a carriage return.
+    pub fn write_raw(&self, id: &str, bytes: &[u8]) -> Result<(), HerdrError> {
+        let term_id = self.resolve_terminal_id(id)?;
+        let mut st = self.core.lock();
+        let terminal = st
+            .reg
+            .terminals
+            .get(&term_id)
+            .ok_or_else(|| HerdrError::Rpc {
+                kind: "not_found".into(),
+                message: format!("no terminal {id:?}"),
+            })?;
+        if !terminal.is_live() {
+            return Err(HerdrError::Rpc {
+                kind: "finished".into(),
+                message: format!("{} has finished", terminal.address),
+            });
+        }
+        terminal.check_program().map_err(|error| HerdrError::Rpc {
+            kind: error.kind,
+            message: error.message,
+        })?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let gated = st.gates.entry(term_id).or_default().viewer(bytes, true);
+        let Some(link) = st.link(term_id) else {
+            return Err(HerdrError::Rpc {
+                kind: "unavailable".into(),
+                message: format!("terminal {id} has no active holder link"),
+            });
+        };
+        link.input(term_id, &gated);
+        Ok(())
+    }
+
+    /// Resizes both the `ghostty-vt` terminal screen and the underlying PTY in the holder.
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), HerdrError> {
+        if cols == 0 || rows == 0 {
+            return Err(HerdrError::Rpc {
+                kind: "invalid_params".into(),
+                message: "cols and rows must be at least 1".into(),
+            });
+        }
+        let term_id = self.resolve_terminal_id(id)?;
+        let mut st = self.core.lock();
+        let terminal = st
+            .reg
+            .terminals
+            .get(&term_id)
+            .ok_or_else(|| HerdrError::Rpc {
+                kind: "not_found".into(),
+                message: format!("no terminal {id:?}"),
+            })?;
+        if !terminal.is_live() {
+            return Err(HerdrError::Rpc {
+                kind: "finished".into(),
+                message: format!("{} has finished", terminal.address),
+            });
+        }
+        if (terminal.cols, terminal.rows) == (cols, rows) {
+            return Ok(());
+        }
+        if let Some(screen) = st.screens.get_mut(&term_id) {
+            screen.resize(cols, rows);
+        }
+        if let Some(rec) = st.reg.terminals.get_mut(&term_id) {
+            rec.cols = cols;
+            rec.rows = rows;
+        }
+        if let Some(link) = st.link(term_id) {
+            link.send(&proto::json_frame(
+                proto::RESIZE,
+                term_id,
+                &proto::Size { cols, rows },
+            ));
+        }
+        self.core.save_soon();
+        self.core
+            .emit(&mut st, "size", term_id, json!({"cols": cols, "rows": rows}));
+        Ok(())
+    }
+
+    /// Produces a replayable ANSI first-paint byte sequence from `ghostty-vt` so an attaching
+    /// viewer (e.g. xterm.js) restores the full screen, cursor, modes, title, and OSC 7501 state.
+    pub fn first_paint(&self, id: &str) -> Result<Vec<u8>, HerdrError> {
+        self.first_paint_with_history(id, DEFAULT_FIRST_PAINT_HISTORY)
+    }
+
+    /// Like [`Self::first_paint`], specifying how many main-screen scrollback lines to include.
+    pub fn first_paint_with_history(
+        &self,
+        id: &str,
+        history: usize,
+    ) -> Result<Vec<u8>, HerdrError> {
+        let term_id = self.resolve_terminal_id(id)?;
+        let st = self.core.lock();
+        self.build_first_paint(&st, term_id, history)
+    }
+
+    /// Returns detailed terminal state, viewport size, and latest OSC 7501 status.
+    pub fn get_session_detail(&self, id: &str) -> Result<SessionDetail, HerdrError> {
+        let term_id = self.resolve_terminal_id(id)?;
+        let st = self.core.lock();
+        session_detail_from_state(&st, term_id)
+    }
+
+    /// Lists detailed terminal views directly from the in-process `herdr-core` registry.
+    pub fn list_session_details(&self, include_finished: bool) -> Vec<SessionDetail> {
+        let st = self.core.lock();
+        st.reg
+            .terminals
+            .values()
+            .filter(|terminal| include_finished || terminal.is_live())
+            .map(session_detail_from_terminal)
+            .collect()
+    }
+
+    /// Synchronously polls buffered raw PTY output chunks with `seq > *cursor`.
+    pub fn poll_raw_output(
+        &self,
+        id: &str,
+        cursor: &mut u64,
+    ) -> Result<Vec<(u64, Vec<u8>)>, HerdrError> {
+        self.ensure_maintenance_tasks();
+        let term_id = self.resolve_terminal_id(id)?;
+        self.ensure_raw_capture(term_id);
+        let chunks = {
+            let buffers = self
+                .raw_buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            buffers
+                .get(&term_id)
+                .map(|buf| buf.chunks_after(*cursor))
+                .unwrap_or_default()
+        };
+        if let Some((last_seq, _)) = chunks.last() {
+            *cursor = *last_seq;
+        }
+        Ok(chunks)
+    }
+
+    /// Event-driven long-poll for incremental raw PTY output chunks, OSC 7501 status changes,
+    /// or process exit.
+    pub async fn wait_raw_output(
+        &self,
+        id: &str,
+        cursor: u64,
+        wait_ms: u64,
+    ) -> Result<RawOutputPoll, HerdrError> {
+        self.poll_stream(id, cursor, false, wait_ms).await
+    }
+
+    /// Combined stream-attach primitive supporting optional `first_paint` snapshot alignment and
+    /// long-polling for incremental raw PTY chunks + state/status/exit updates.
+    pub async fn poll_stream(
+        &self,
+        id: &str,
+        cursor: u64,
+        include_first_paint: bool,
+        wait_ms: u64,
+    ) -> Result<RawOutputPoll, HerdrError> {
+        self.ensure_maintenance_tasks();
+        let term_id = self.resolve_terminal_id(id)?;
+        self.ensure_raw_capture(term_id);
+
+        if include_first_paint {
+            let (paint, detail) = {
+                let st = self.core.lock();
+                let paint = self.build_first_paint(&st, term_id, DEFAULT_FIRST_PAINT_HISTORY)?;
+                let detail = session_detail_from_state(&st, term_id)?;
+                (paint, detail)
+            };
+            self.flush_raw_capture(term_id).await;
+            let next_cursor = {
+                let buffers = self
+                    .raw_buffers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                buffers
+                    .get(&term_id)
+                    .map(RawOutputBuffer::latest_seq)
+                    .unwrap_or(0)
+            };
+            return Ok(RawOutputPoll {
+                first_paint: Some(paint),
+                chunks: Vec::new(),
+                next_cursor,
+                state: detail.state,
+                status: detail.status,
+                exit_code: detail.exit_code,
+            });
+        }
+
+        let initial_detail = {
+            let st = self.core.lock();
+            session_detail_from_state(&st, term_id)?
+        };
+        self.flush_raw_capture(term_id).await;
+
+        let notify = {
+            let mut buffers = self
+                .raw_buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let buf = buffers.entry(term_id).or_insert_with(RawOutputBuffer::new);
+            let chunks = buf.chunks_after(cursor);
+            if !chunks.is_empty() || wait_ms == 0 || initial_detail.state != "live" {
+                let next_cursor = chunks
+                    .last()
+                    .map(|(seq, _)| *seq)
+                    .unwrap_or(cursor);
+                return Ok(RawOutputPoll {
+                    first_paint: None,
+                    chunks,
+                    next_cursor,
+                    state: initial_detail.state,
+                    status: initial_detail.status,
+                    exit_code: initial_detail.exit_code,
+                });
+            }
+            Arc::clone(&buf.notify)
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let raw_notified = notify.notified();
+            tokio::pin!(raw_notified);
+            raw_notified.as_mut().enable();
+
+            let core_changed = self.core.changed.notified();
+            tokio::pin!(core_changed);
+            core_changed.as_mut().enable();
+
+            let chunks = {
+                let buffers = self
+                    .raw_buffers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                buffers
+                    .get(&term_id)
+                    .map(|buf| buf.chunks_after(cursor))
+                    .unwrap_or_default()
+            };
+            let current_detail = {
+                let st = self.core.lock();
+                session_detail_from_state(&st, term_id)?
+            };
+            let state_or_status_changed = current_detail.state != initial_detail.state
+                || current_detail.status != initial_detail.status
+                || current_detail.exit_code != initial_detail.exit_code;
+
+            if !chunks.is_empty() || state_or_status_changed || Instant::now() >= deadline {
+                if state_or_status_changed && chunks.is_empty() {
+                    self.flush_raw_capture(term_id).await;
+                    let final_chunks = {
+                        let buffers = self
+                            .raw_buffers
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        buffers
+                            .get(&term_id)
+                            .map(|buf| buf.chunks_after(cursor))
+                            .unwrap_or_default()
+                    };
+                    let next_cursor = final_chunks
+                        .last()
+                        .map(|(seq, _)| *seq)
+                        .unwrap_or(cursor);
+                    return Ok(RawOutputPoll {
+                        first_paint: None,
+                        chunks: final_chunks,
+                        next_cursor,
+                        state: current_detail.state,
+                        status: current_detail.status,
+                        exit_code: current_detail.exit_code,
+                    });
+                }
+                let next_cursor = chunks
+                    .last()
+                    .map(|(seq, _)| *seq)
+                    .unwrap_or(cursor);
+                return Ok(RawOutputPoll {
+                    first_paint: None,
+                    chunks,
+                    next_cursor,
+                    state: current_detail.state,
+                    status: current_detail.status,
+                    exit_code: current_detail.exit_code,
+                });
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::select! {
+                _ = &mut raw_notified => {}
+                _ = &mut core_changed => {}
+                _ = tokio::time::sleep(remaining) => {}
+            }
+        }
     }
 
     pub async fn send_input(&self, id: &str, text: &str) -> Result<(), HerdrError> {
@@ -487,6 +937,225 @@ impl EmbeddedHerdrDriver {
             .is_some_and(|terminal| terminal.is_live())
     }
 
+    fn build_first_paint(
+        &self,
+        st: &herdr_core::runtime::State,
+        term_id: u32,
+        history: usize,
+    ) -> Result<Vec<u8>, HerdrError> {
+        let terminal = st
+            .reg
+            .terminals
+            .get(&term_id)
+            .ok_or_else(|| HerdrError::Rpc {
+                kind: "not_found".into(),
+                message: format!("no terminal id {term_id}"),
+            })?;
+        if let Some(screen) = st.screens.get(&term_id) {
+            let mut paint = vec![0x18];
+            paint.extend(screen.paint(history));
+            paint.extend(if terminal.win32_input {
+                b"\x1b[?9001h".as_slice()
+            } else {
+                b"\x1b[?9001l".as_slice()
+            });
+            let root = terminal.status.iter().map(|s| ("", s));
+            for (rid, status) in root.chain(terminal.records.iter().map(|(k, s)| (k.as_str(), s))) {
+                paint.extend(status.encode(rid).as_bytes());
+            }
+            if let Some(continuation) = screen.continuation() {
+                paint.extend(continuation);
+            }
+            return Ok(paint);
+        }
+        // Finished terminal fallback: replay saved plain text with CRLF line endings.
+        let text = self.core.screen_text(st, term_id).unwrap_or_default();
+        let mut paint = b"\x1b[!p\x1b[H\x1b[2J".to_vec();
+        for (idx, line) in text.split('\n').enumerate() {
+            if idx > 0 {
+                paint.extend_from_slice(b"\r\n");
+            }
+            paint.extend_from_slice(line.as_bytes());
+        }
+        Ok(paint)
+    }
+
+    fn ensure_raw_capture(&self, term_id: u32) {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
+        let needs_spawn = {
+            let buffers = self
+                .raw_buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            buffers
+                .get(&term_id)
+                .and_then(|buf| buf.flush_tx.as_ref())
+                .is_none_or(|tx| tx.is_closed())
+        };
+        if !needs_spawn {
+            return;
+        }
+
+        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        {
+            let mut st = self.core.lock();
+            let is_live = st
+                .reg
+                .terminals
+                .get(&term_id)
+                .is_some_and(|terminal| terminal.is_live());
+            if !is_live {
+                return;
+            }
+            st.output_watch
+                .entry(term_id)
+                .or_default()
+                .push(raw_tx.clone());
+        }
+
+        let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        {
+            let mut buffers = self
+                .raw_buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = buffers.entry(term_id).or_insert_with(RawOutputBuffer::new);
+            if entry
+                .flush_tx
+                .as_ref()
+                .is_some_and(|existing| !existing.is_closed())
+            {
+                drop(buffers);
+                let mut st = self.core.lock();
+                if let Some(watchers) = st.output_watch.get_mut(&term_id) {
+                    watchers.retain(|w| !w.same_channel(&raw_tx));
+                    if watchers.is_empty() {
+                        st.output_watch.remove(&term_id);
+                    }
+                }
+                return;
+            }
+            entry.flush_tx = Some(flush_tx);
+        }
+
+        let core = Arc::clone(&self.core);
+        let buffers = Arc::clone(&self.raw_buffers);
+        let mut stop_rx = self.maintenance_stop.subscribe();
+        let task = handle.spawn(async move {
+            let _guard = OutputWatchGuard {
+                core: Arc::clone(&core),
+                term_id,
+                sender: raw_tx,
+            };
+            let drain_pending = |raw_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| {
+                let mut drained = Vec::new();
+                while let Ok(bytes) = raw_rx.try_recv() {
+                    if !bytes.is_empty() {
+                        drained.push(bytes);
+                    }
+                }
+                if !drained.is_empty() {
+                    let mut guard = buffers
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let buf = guard.entry(term_id).or_insert_with(RawOutputBuffer::new);
+                    for chunk in drained {
+                        buf.push(chunk);
+                    }
+                }
+            };
+
+            loop {
+                let changed = core.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+
+                let is_live = core
+                    .lock()
+                    .reg
+                    .terminals
+                    .get(&term_id)
+                    .is_some_and(|terminal| terminal.is_live());
+                if !is_live {
+                    drain_pending(&mut raw_rx);
+                    while let Ok(ack) = flush_rx.try_recv() {
+                        let _ = ack.send(());
+                    }
+                    break;
+                }
+
+                tokio::select! {
+                    biased;
+                    maybe_bytes = raw_rx.recv() => {
+                        match maybe_bytes {
+                            Some(bytes) => {
+                                if !bytes.is_empty() {
+                                    let mut guard = buffers
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    let buf = guard.entry(term_id).or_insert_with(RawOutputBuffer::new);
+                                    buf.push(bytes);
+                                }
+                                drain_pending(&mut raw_rx);
+                            }
+                            None => break,
+                        }
+                    }
+                    maybe_ack = flush_rx.recv() => {
+                        drain_pending(&mut raw_rx);
+                        if let Some(ack) = maybe_ack {
+                            let _ = ack.send(());
+                        }
+                    }
+                    _ = stop_rx.changed() => {
+                        drain_pending(&mut raw_rx);
+                        while let Ok(ack) = flush_rx.try_recv() {
+                            let _ = ack.send(());
+                        }
+                        break;
+                    }
+                    _ = changed => {}
+                }
+            }
+
+            let mut guard = buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(buf) = guard.get_mut(&term_id) {
+                buf.flush_tx = None;
+                buf.notify.notify_waiters();
+            }
+        });
+
+        if let Ok(mut guard) = self.maintenance_tasks.lock() {
+            guard.push(task);
+        }
+    }
+
+    async fn flush_raw_capture(&self, term_id: u32) {
+        let flush_tx = {
+            let buffers = self
+                .raw_buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            buffers
+                .get(&term_id)
+                .and_then(|buf| buf.flush_tx.clone())
+        };
+        if let Some(tx) = flush_tx {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx.send(ack_tx).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_millis(200), ack_rx).await;
+            }
+        }
+    }
+
     fn ensure_maintenance_tasks(&self) {
         if self.shut_down.load(Ordering::SeqCst) {
             return;
@@ -734,6 +1403,46 @@ fn load_or_create_core_info(state: &Path) -> std::io::Result<CoreInfo> {
     let bytes = serde_json::to_vec_pretty(&info).map_err(std::io::Error::other)?;
     write_atomic(&path, &bytes)?;
     Ok(info)
+}
+
+fn session_detail_from_state(
+    st: &herdr_core::runtime::State,
+    term_id: u32,
+) -> Result<SessionDetail, HerdrError> {
+    let terminal = st
+        .reg
+        .terminals
+        .get(&term_id)
+        .ok_or_else(|| HerdrError::Rpc {
+            kind: "not_found".into(),
+            message: format!("no terminal id {term_id}"),
+        })?;
+    Ok(session_detail_from_terminal(terminal))
+}
+
+fn session_detail_from_terminal(terminal: &herdr_core::terminals::Terminal) -> SessionDetail {
+    let status = terminal.status.as_ref().map(|s| HerdrOscStatus {
+        state: s.state.clone(),
+        kind: s.kind.clone(),
+        progress: s.progress,
+        app: s.app.clone(),
+        title: s.title.clone(),
+        msg: s.msg.clone(),
+        updated_ms: terminal.status_ms,
+    });
+    SessionDetail {
+        id: terminal.address.clone(),
+        name: terminal.name.clone(),
+        state: terminal.state.clone(),
+        pid: terminal.pid,
+        exit_code: terminal.exit_code,
+        cols: terminal.cols,
+        rows: terminal.rows,
+        status,
+        title: terminal.title.clone(),
+        created_ms: terminal.created_ms,
+        finished_ms: terminal.finished_ms,
+    }
 }
 
 fn parse_summary(value: &Value) -> Result<SessionSummary, HerdrError> {
