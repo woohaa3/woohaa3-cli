@@ -1,4 +1,5 @@
 mod canvas_cmd;
+mod credentials_rpc;
 mod engine_turn;
 mod host_bridge;
 mod ipc;
@@ -205,6 +206,46 @@ enum ProviderAction {
     List,
     Check { id: String },
     Reload,
+    /// 列出已保存在加密金库中的 Provider 凭据（不含明文密钥）。
+    Credentials {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        provider_id: Option<String>,
+    },
+    /// 保存或更新一个 Provider 的地址与加密 API 密钥。
+    Set {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        provider_id: Option<String>,
+        #[arg(long, default_value = "site")]
+        scope: String,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long, default_value = "chat-completions")]
+        protocol: String,
+        #[arg(long)]
+        default_model: Option<String>,
+        #[arg(long)]
+        api_key_env: Option<String>,
+        #[arg(long, action = ArgAction::SetTrue)]
+        api_key_stdin: bool,
+        #[arg(long, action = ArgAction::SetTrue)]
+        clear_api_key: bool,
+    },
+    /// 测试金库中指定 Provider 凭据连通性。
+    Test {
+        id: String,
+        #[arg(long)]
+        protocol: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+    /// 从加密金库移除并擦除指定 Provider 凭据。
+    Remove { id: String },
 }
 #[derive(Args)]
 struct ProviderCommand {
@@ -270,6 +311,7 @@ struct AppState {
     workspaces: Option<Arc<woohaa3_workspace::service::CanvasWorkspacesService>>,
     procs: Arc<proc_rpc::ProcSupervisor>,
     pkg: Arc<pkg_rpc::PkgRpcController>,
+    vault: Arc<woohaa3_secrets::CredentialVault>,
     terminals: Arc<terminal_rpc::TerminalManager>,
     host_bridge: Option<Arc<host_bridge::HostBridgeClient>>,
     workspace_key: String,
@@ -365,7 +407,17 @@ fn read_identity_file(state_dir: &Path) -> Result<DaemonIdentityV2, String> {
 impl AppState {
     fn open(a: &RuntimeArgs) -> Result<Arc<Self>, String> {
         let kernel = RuntimeKernel::open(&a.state, &a.workspace_key).map_err(|e| e.to_string())?;
-        let roots = a.ext_dir.clone();
+        let mut roots = a.ext_dir.clone();
+        if roots.is_empty()
+            && let Ok(raw_dirs) = std::env::var("WOOHAA3_EXTENSION_DIRS")
+        {
+            for item in raw_dirs.split(',') {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    roots.push(PathBuf::from(trimmed));
+                }
+            }
+        }
         let ds = if roots.is_empty() {
             vec![]
         } else {
@@ -411,8 +463,13 @@ impl AppState {
             a.state.join("stdio"),
         ));
         let pkg = Arc::new(pkg_rpc::PkgRpcController::new(a.state.clone(), None, None));
+        let vault = Arc::new(
+            woohaa3_secrets::CredentialVault::open(&a.state).map_err(|e| e.to_string())?,
+        );
         let terminals = Arc::new(
-            terminal_rpc::TerminalManager::new(a.state.clone()).with_pkg(pkg.clone()),
+            terminal_rpc::TerminalManager::new(a.state.clone())
+                .with_pkg(pkg.clone())
+                .with_vault(vault.clone()),
         );
         let host_bridge_identity = a.host_bridge_identity.clone().or_else(|| {
             std::env::var_os("WOOHAA3_HOST_BRIDGE_IDENTITY")
@@ -442,6 +499,7 @@ impl AppState {
             workspaces,
             procs,
             pkg,
+            vault,
             terminals,
             host_bridge,
             workspace_key: a.workspace_key.clone(),
@@ -631,6 +689,9 @@ async fn route(s: Arc<AppState>, req: JsonRpcRequest, require_auth: bool) -> Jso
         "provider.submit" => provider_submit(&s, &q).await,
         "provider.status" => provider_status(&s, &q).await,
         "provider.cancel" => provider_cancel(&s, &q).await,
+        m if credentials_rpc::is_credentials_rpc_method(m) => {
+            credentials_rpc::dispatch_credentials_rpc(&s.vault, m, &q).await
+        }
         _ => Err((-32601, format!("method not found: {}", req.method))),
     };
     match r {
@@ -785,7 +846,23 @@ fn manager(state: &Path, lock: Option<&Path>, pkg_dir: Option<&Path>) -> Result<
     engine_turn::open_package_manager_lenient(state, lock, pkg_dir)
 }
 fn desc(d: &ProviderPluginDescriptor) -> Value {
-    json!({"extension_id":d.extension_id,"version":d.version,"runtime":format!("{:?}",d.runtime),"entry":d.entry,"revision":d.revision,"config_prefix":d.config_prefix})
+    let provider_id = d
+        .config_prefix
+        .strip_prefix("providers.")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| d.extension_id.strip_suffix("-provider").unwrap_or(&d.extension_id));
+    json!({
+        "extension_id": d.extension_id,
+        "extensionId": d.extension_id,
+        "provider_id": provider_id,
+        "providerId": provider_id,
+        "version": d.version,
+        "runtime": format!("{:?}", d.runtime),
+        "entry": d.entry,
+        "revision": d.revision,
+        "config_prefix": d.config_prefix,
+        "configPrefix": d.config_prefix,
+    })
 }
 async fn provider_list(s: &AppState) -> Result<Value, (i32, String)> {
     Ok(
@@ -805,55 +882,206 @@ async fn provider_manifest(s: &AppState, q: &Value) -> Result<Value, (i32, Strin
     )
     .map_err(internal)
 }
+fn inject_provider_vault_config(
+    s: &AppState,
+    provider: &str,
+    q: &Value,
+) -> (Value, Vec<String>) {
+    let mut cfg = q.get("config").cloned().unwrap_or_else(|| json!({}));
+    let mut secrets = Vec::new();
+    let Some(map) = cfg.as_object_mut() else {
+        return (cfg, secrets);
+    };
+    let existing_key = map
+        .get("apiKey")
+        .or_else(|| map.get("api_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(k) = existing_key.as_ref() {
+        secrets.push(k.clone());
+    }
+    let has_base = map
+        .get("baseUrl")
+        .or_else(|| map.get("baseURL"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.trim().is_empty());
+
+    let short = provider.strip_suffix("-provider").unwrap_or(provider);
+    let lookup = q
+        .get("credentialId")
+        .or_else(|| q.get("serviceConnectionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(short);
+    let provider_proto = format!("provider:{short}");
+    if let Ok(Some((resolved, _, matched_url))) =
+        s.vault
+            .resolve_endpoint_and_secret(lookup, &[provider_proto.as_str(), "chat-completions"])
+    {
+        let secret = resolved.api_key().to_owned();
+        if !secret.trim().is_empty() {
+            secrets.push(secret.clone());
+            if existing_key.is_none() {
+                map.insert("apiKey".to_owned(), Value::String(secret));
+            }
+        }
+        if !has_base
+            && let Some(url) = matched_url
+            && !url.trim().is_empty()
+        {
+            map.insert("baseUrl".to_owned(), Value::String(url));
+        }
+    }
+    (cfg, secrets)
+}
+
+fn scrub_provider_err(err: impl std::fmt::Display, secrets: &[String]) -> (i32, String) {
+    let mut msg = err.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            msg = msg.replace(secret, "[REDACTED]");
+        }
+    }
+    (-32603, msg)
+}
+
 async fn provider_catalog(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
+    let provider = need(q, "provider")?;
+    let (config, secrets) = inject_provider_vault_config(s, provider, q);
     s.providers
-        .catalog(
-            need(q, "provider")?,
-            q.get("config").cloned().unwrap_or_else(|| json!({})),
-        )
+        .catalog(provider, config)
         .await
-        .map_err(internal)
+        .map_err(|e| scrub_provider_err(e, &secrets))
 }
+
 async fn provider_submit(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
-    let req = serde_json::from_value(q.get("request").cloned().unwrap_or_else(|| q.clone()))
-        .map_err(|e| (-32602, e.to_string()))?;
-    serde_json::to_value(
-        s.providers
-            .submit(
-                need(q, "provider")?,
-                q.get("config").cloned().unwrap_or_else(|| json!({})),
-                req,
-            )
-            .await
-            .map_err(internal)?,
-    )
-    .map_err(internal)
+    let provider = need(q, "provider")?;
+    let (config, secrets) = inject_provider_vault_config(s, provider, q);
+    let req: woohaa3_protocol::ProviderSubmitRequest =
+        serde_json::from_value(q.get("request").cloned().unwrap_or_else(|| q.clone()))
+            .map_err(|e| (-32602, e.to_string()))?;
+    let model_id = req.model.clone();
+    let submitted = s
+        .providers
+        .submit(provider, config, req)
+        .await
+        .map_err(|e| scrub_provider_err(e, &secrets))?;
+    let value = serde_json::to_value(&submitted).map_err(internal)?;
+    if let (Some(store), Some(job_id)) = (
+        s.kernel.state_store(),
+        q.get("jobId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned),
+    ) {
+        let job = woohaa3_kernel::MediaJob {
+            job_id,
+            turn_id: submitted.turn_id.clone(),
+            provider_id: provider.to_owned(),
+            model_id,
+            status: format!("{:?}", submitted.status).to_lowercase(),
+            media_state: "submitted".to_owned(),
+            upstream_operation_json: Some(value.to_string()),
+            storage_key: None,
+            artifact_path: None,
+            checksum: None,
+            media_type: None,
+            size_bytes: None,
+            error_json: None,
+            updated_at: woohaa3_kernel::now_ms(),
+        };
+        let _ = store.upsert_media_job(&job);
+    }
+    Ok(value)
 }
+
 async fn provider_status(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
+    let stored_job = q
+        .get("jobId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|job_id| s.kernel.state_store()?.media_job(job_id).ok().flatten());
+    let provider = q
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| stored_job.as_ref().map(|j| j.provider_id.clone()))
+        .ok_or((-32602, "missing provider".to_owned()))?;
+    let operation = q
+        .get("operation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            stored_job.as_ref().and_then(|j| {
+                j.upstream_operation_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| {
+                        v.get("external_job_id")
+                            .or_else(|| v.get("turn_id"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .or_else(|| Some(j.turn_id.clone()))
+            })
+        })
+        .ok_or((-32602, "missing operation".to_owned()))?;
+
+    let (config, secrets) = inject_provider_vault_config(s, &provider, q);
     let d = s.kernel.state_dir.join("media-staging");
     tokio::fs::create_dir_all(&d).await.map_err(internal)?;
-    serde_json::to_value(
-        s.providers
-            .status(
-                need(q, "provider")?,
-                q.get("config").cloned().unwrap_or_else(|| json!({})),
-                need(q, "operation")?,
-                &d,
-            )
-            .await
-            .map_err(internal)?,
-    )
-    .map_err(internal)
-}
-async fn provider_cancel(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
-    s.providers
-        .cancel(
-            need(q, "provider")?,
-            q.get("config").cloned().unwrap_or_else(|| json!({})),
-            need(q, "operation")?,
-        )
+    let status = s
+        .providers
+        .status(&provider, config, &operation, &d)
         .await
-        .map_err(internal)
+        .map_err(|e| scrub_provider_err(e, &secrets))?;
+    if let (Some(store), Some(mut job)) = (s.kernel.state_store(), stored_job) {
+        job.status = format!("{:?}", status.status).to_lowercase();
+        if let Some(first) = status.artifacts.first() {
+            job.artifact_path = Some(first.path.clone());
+            job.checksum = Some(first.checksum.clone());
+            job.media_type = Some(first.media_type.clone());
+            job.size_bytes = Some(first.size);
+        }
+        job.updated_at = woohaa3_kernel::now_ms();
+        let _ = store.upsert_media_job(&job);
+    }
+    let mut value = serde_json::to_value(status).map_err(internal)?;
+    if let Some(obj) = value.as_object_mut() {
+        let dir_str = d.to_string_lossy().into_owned();
+        obj.insert("staging_dir".to_owned(), Value::String(dir_str.clone()));
+        obj.insert("stagingDir".to_owned(), Value::String(dir_str));
+    }
+    Ok(value)
+}
+
+async fn provider_cancel(s: &AppState, q: &Value) -> Result<Value, (i32, String)> {
+    let provider = need(q, "provider")?;
+    let operation = need(q, "operation")?;
+    let (config, secrets) = inject_provider_vault_config(s, provider, q);
+    let res = s
+        .providers
+        .cancel(provider, config, operation)
+        .await
+        .map_err(|e| scrub_provider_err(e, &secrets))?;
+    if let Some(store) = s.kernel.state_store()
+        && let Ok(Some(mut job)) = store.media_job_by_turn(operation)
+    {
+        job.status = "cancelled".to_owned();
+        job.media_state = "cancelled".to_owned();
+        job.updated_at = woohaa3_kernel::now_ms();
+        let _ = store.upsert_media_job(&job);
+    }
+    Ok(res)
 }
 
 async fn stream<R: tokio::io::AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -1299,12 +1527,140 @@ async fn direct_pkg(a: PkgCommand) -> Result<(), String> {
     Ok(())
 }
 async fn direct_provider(a: ProviderCommand) -> Result<(), String> {
-    let s = AppState::open(&a.runtime)?;
+    let live = discover_live_daemon(&a.runtime.state, &a.runtime.workspace_key).await;
     match a.action {
-        ProviderAction::List => out(provider_list(&s).await.map_err(|(_, e)| e)?)?,
-        ProviderAction::Reload => out(provider_reload(&s).await.map_err(|(_, e)| e)?)?,
+        ProviderAction::List => {
+            if let Some(client) = live.as_ref() {
+                out(rpc_result(client, "provider.list", json!({})).await?)?;
+            } else {
+                let s = AppState::open(&a.runtime)?;
+                out(provider_list(&s).await.map_err(|(_, e)| e)?)?;
+            }
+        }
+        ProviderAction::Reload => {
+            if let Some(client) = live.as_ref() {
+                out(rpc_result(client, "provider.reload", json!({})).await?)?;
+            } else {
+                let s = AppState::open(&a.runtime)?;
+                out(provider_reload(&s).await.map_err(|(_, e)| e)?)?;
+            }
+        }
         ProviderAction::Check { id } => {
-            out(s.providers.manifest(&id).await.map_err(|e| e.to_string())?)?
+            if let Some(client) = live.as_ref() {
+                out(rpc_result(client, "provider.manifest", json!({ "provider": id })).await?)?;
+            } else {
+                let s = AppState::open(&a.runtime)?;
+                out(s.providers.manifest(&id).await.map_err(|e| e.to_string())?)?;
+            }
+        }
+        ProviderAction::Credentials { scope, provider_id } => {
+            let params = json!({
+                "scope": scope,
+                "providerId": provider_id,
+                "includeDisabled": true
+            });
+            if let Some(client) = live.as_ref() {
+                out(rpc_result(client, "credentials.list", params).await?)?;
+            } else {
+                let vault = woohaa3_secrets::CredentialVault::open(&a.runtime.state)
+                    .map_err(|e| e.to_string())?;
+                out(
+                    credentials_rpc::dispatch_credentials_rpc(&vault, "credentials.list", &params)
+                        .await
+                        .map_err(|(_, e)| e)?,
+                )?;
+            }
+        }
+        ProviderAction::Set {
+            id,
+            name,
+            provider_id,
+            scope,
+            base_url,
+            protocol,
+            default_model,
+            api_key_env,
+            api_key_stdin,
+            clear_api_key,
+        } => {
+            let api_key = if api_key_stdin {
+                let mut line = String::new();
+                io::stdin()
+                    .lock()
+                    .read_line(&mut line)
+                    .map_err(|e| format!("failed to read api key from stdin: {e}"))?;
+                let trimmed = line.trim().to_owned();
+                if trimmed.is_empty() { None } else { Some(trimmed) }
+            } else if let Some(env_name) = api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let val = std::env::var(env_name)
+                    .map_err(|_| format!("environment variable `{env_name}` is not set"))?;
+                let trimmed = val.trim().to_owned();
+                if trimmed.is_empty() { None } else { Some(trimmed) }
+            } else {
+                None
+            };
+            let endpoints = base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|url| vec![json!({ "protocol": protocol, "baseUrl": url })]);
+            let params = json!({
+                "id": id,
+                "scope": scope,
+                "providerId": provider_id,
+                "name": name,
+                "endpoints": endpoints,
+                "defaultModel": default_model,
+                "apiKey": api_key,
+                "clearApiKey": clear_api_key
+            });
+            if let Some(client) = live.as_ref() {
+                out(rpc_result(client, "credentials.save", params).await?)?;
+            } else {
+                let vault = woohaa3_secrets::CredentialVault::open(&a.runtime.state)
+                    .map_err(|e| e.to_string())?;
+                out(
+                    credentials_rpc::dispatch_credentials_rpc(&vault, "credentials.save", &params)
+                        .await
+                        .map_err(|(_, e)| e)?,
+                )?;
+            }
+        }
+        ProviderAction::Test {
+            id,
+            protocol,
+            base_url,
+        } => {
+            let params = json!({
+                "id": id,
+                "protocol": protocol,
+                "baseUrl": base_url
+            });
+            if let Some(client) = live.as_ref() {
+                out(rpc_result(client, "credentials.test", params).await?)?;
+            } else {
+                let vault = woohaa3_secrets::CredentialVault::open(&a.runtime.state)
+                    .map_err(|e| e.to_string())?;
+                out(
+                    credentials_rpc::dispatch_credentials_rpc(&vault, "credentials.test", &params)
+                        .await
+                        .map_err(|(_, e)| e)?,
+                )?;
+            }
+        }
+        ProviderAction::Remove { id } => {
+            let params = json!({ "id": id });
+            if let Some(client) = live.as_ref() {
+                out(rpc_result(client, "credentials.delete", params).await?)?;
+            } else {
+                let vault = woohaa3_secrets::CredentialVault::open(&a.runtime.state)
+                    .map_err(|e| e.to_string())?;
+                out(
+                    credentials_rpc::dispatch_credentials_rpc(&vault, "credentials.delete", &params)
+                        .await
+                        .map_err(|(_, e)| e)?,
+                )?;
+            }
         }
     }
     Ok(())

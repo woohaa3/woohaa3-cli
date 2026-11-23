@@ -232,6 +232,8 @@ impl std::fmt::Debug for McpParams {
 #[serde(rename_all = "camelCase")]
 struct ProviderInjectionParams {
     #[serde(default)]
+    credential_id: Option<String>,
+    #[serde(default)]
     service_connection_id: Option<String>,
     #[serde(default)]
     wire_api: Option<String>,
@@ -246,6 +248,7 @@ struct ProviderInjectionParams {
 impl std::fmt::Debug for ProviderInjectionParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderInjectionParams")
+            .field("credential_id", &self.credential_id)
             .field("service_connection_id", &self.service_connection_id)
             .field("wire_api", &self.wire_api)
             .field("base_url", &self.base_url)
@@ -326,6 +329,7 @@ pub struct TerminalManager {
     herdr_dir: PathBuf,
     isolated_root: PathBuf,
     pkg: Option<Arc<crate::pkg_rpc::PkgRpcController>>,
+    vault: Option<Arc<woohaa3_secrets::CredentialVault>>,
     driver: AsyncMutex<Option<Arc<EmbeddedHerdrDriver>>>,
     sessions: StdMutex<HashMap<String, PersistedTerminalRecord>>,
     redactors: StdMutex<HashMap<String, Redactor>>,
@@ -350,6 +354,7 @@ impl TerminalManager {
             herdr_dir,
             isolated_root,
             pkg: None,
+            vault: None,
             driver: AsyncMutex::new(None),
             sessions: StdMutex::new(map),
             redactors: StdMutex::new(HashMap::new()),
@@ -360,6 +365,13 @@ impl TerminalManager {
     /// and isolated Provider/MCP/OSC 7501 launch plans via `woohaa3-pkg`.
     pub fn with_pkg(mut self, pkg: Arc<crate::pkg_rpc::PkgRpcController>) -> Self {
         self.pkg = Some(pkg);
+        self
+    }
+
+    /// Attaches the daemon's `CredentialVault` so `providerInjection` can resolve secrets by
+    /// `credentialId` / `serviceConnectionId` in memory without host plaintext passthrough.
+    pub fn with_vault(mut self, vault: Arc<woohaa3_secrets::CredentialVault>) -> Self {
+        self.vault = Some(vault);
         self
     }
 
@@ -579,6 +591,7 @@ impl TerminalManager {
                     service_connection_id = provider
                         .service_connection_id
                         .as_deref()
+                        .or(provider.credential_id.as_deref())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned);
@@ -591,24 +604,76 @@ impl TerminalManager {
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned);
                 }
-                let base_url = provider.base_url.unwrap_or_default().trim().to_owned();
-                let api_key = provider.api_key.unwrap_or_default();
-                if !api_key.trim().is_empty() {
-                    secrets_for_redactor.push(api_key.clone());
-                }
-                let wire_api = provider
+                let mut base_url = provider.base_url.unwrap_or_default().trim().to_owned();
+                let mut api_key = provider.api_key.unwrap_or_default();
+                let mut wire_api = provider
                     .wire_api
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(if tool_id == "claude" {
-                        "anthropic-messages"
+                    .map(ToOwned::to_owned);
+
+                // Prefer unsealing directly from daemon CredentialVault when credentialId /
+                // serviceConnectionId is provided and apiKey (or baseUrl) is omitted.
+                if (api_key.trim().is_empty() || base_url.is_empty())
+                    && let Some(vault) = self.vault.as_deref()
+                {
+                    let lookup_id = provider
+                        .credential_id
+                        .as_deref()
+                        .or(service_connection_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(lookup_id) = lookup_id {
+                        let preferred: Vec<&str> = match wire_api.as_deref() {
+                            Some("openai-responses") | Some("responses") => {
+                                vec!["responses", "openai-responses", "chat-completions"]
+                            }
+                            Some("anthropic-messages") | Some("messages") => {
+                                vec!["messages", "anthropic-messages", "chat-completions"]
+                            }
+                            _ => vec!["chat-completions", "responses", "messages"],
+                        };
+                        if let Ok(Some((resolved, matched_proto, matched_url))) =
+                            vault.resolve_endpoint_and_secret(lookup_id, &preferred)
+                        {
+                            if api_key.trim().is_empty() {
+                                api_key = resolved.api_key().to_owned();
+                            }
+                            if base_url.is_empty()
+                                && let Some(url) = matched_url
+                            {
+                                base_url = url;
+                            }
+                            if wire_api.is_none()
+                                && let Some(proto) = matched_proto
+                            {
+                                wire_api = Some(match proto.as_str() {
+                                    "responses" | "openai-responses" => {
+                                        "openai-responses".to_owned()
+                                    }
+                                    "messages" | "anthropic-messages" => {
+                                        "anthropic-messages".to_owned()
+                                    }
+                                    _ => "chat-completions".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if !api_key.trim().is_empty() {
+                    secrets_for_redactor.push(api_key.clone());
+                }
+                let wire_api = wire_api.unwrap_or_else(|| {
+                    if tool_id == "claude" {
+                        "anthropic-messages".to_owned()
                     } else if tool_id == "codex" {
-                        "openai-responses"
+                        "openai-responses".to_owned()
                     } else {
-                        "chat-completions"
-                    })
-                    .to_owned();
+                        "chat-completions".to_owned()
+                    }
+                });
                 Some(woohaa3_pkg::launcher::TerminalProviderInjection {
                     service_connection_id: service_connection_id.clone(),
                     wire_api,

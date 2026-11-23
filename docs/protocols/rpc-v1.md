@@ -12,6 +12,7 @@
 | [`host-bridge-v1.md`](./host-bridge-v1.md) | daemon → 宿主的反向回调协议 |
 | [`provider-v1.md`](./provider-v1.md) | `woohaa3-provider-v1` 插件发现与 stdio 协议 |
 | [`terminal-v1.md`](./terminal-v1.md) | `terminal.*` 嵌入式 Herdr 终端与 `pkg.catalogProbe` 协议 |
+| [`credentials-v1.md`](./credentials-v1.md) | `credentials.*` 统一加密凭据与 Provider 配置协议 |
 
 本文档描述的是 **v1**。破坏性变更必须提升 major（`rpc-v2.md`），新增方法 / 新增可选字段属于
 向后兼容变更，可直接在 v1 内演进；实现必须对未知字段宽容（不使用 `deny_unknown_fields`）。
@@ -412,9 +413,16 @@ daemon 启动顺序必须是 **先获取 `WriterLock` → 再清理陈旧 socket
 ### 5.6 `provider.*`
 
 `provider.list` / `provider.reload` / `provider.manifest` / `provider.catalog` / `provider.submit` /
-`provider.status` / `provider.cancel` 是 daemon 对插件宿主的控制面，其插件侧协议见
-[`provider-v1.md`](./provider-v1.md)。这组方法**不属于**宿主对 daemon 的稳定 API，宿主应通过
-`provider.*` 的上层封装（媒体任务）间接使用。
+`provider.status` / `provider.cancel` 是 daemon 对媒体生成插件宿主的控制面，插件侧协议见
+[`provider-v1.md`](./provider-v1.md)。`provider.submit` 产生的长耗时任务持久化于 `provider_jobs`，
+支持 daemon/宿主重启后通过 `provider.status` 自动续轮询；当请求携带 `credentialId` 时由 daemon
+直接从 `woohaa3-secrets` 金库解封密钥注入插件进程。
+
+### 5.7 `credentials.*`
+
+`credentials.list` / `credentials.get` / `credentials.save` / `credentials.delete` / `credentials.test` /
+`credentials.importLegacy` 是 `woohaa3-cli` 统一加密凭据金库接口，完整契约见
+[`credentials-v1.md`](./credentials-v1.md)。所有方法均遵循 write-only 约束，响应永不返回明文 `apiKey`。
 
 ---
 

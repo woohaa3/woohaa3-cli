@@ -24,8 +24,8 @@ daemon 里的执行器**没有**宿主的：
 因此 daemon 在回合期间通过一条**只监听本机、带 token、方法白名单固定**的回调通道向宿主请求，
 宿主保留全部权威与秘密。
 
-**核心不变量**：权威状态（Y.Doc、`TurnAuthority`、凭据、工具 grant、会话账本）**永不**离开宿主进程；
-workspace 目录里只允许出现派生的、非权威的文件。
+**核心不变量**：画布权威状态（Y.Doc、`TurnAuthority`、MCP 工具 grant、OAuth 临时令牌）**永不**离开宿主进程；
+workspace 目录里只允许出现派生的、非权威的文件。Provider API Key 与服务连接配置已按 [`credentials-v1.md`](./credentials-v1.md) 统一收归 `woohaa3-cli` 加密金库管理，`connection.credential` 仅保留给尚未迁完的历史兼容路径。
 
 ---
 

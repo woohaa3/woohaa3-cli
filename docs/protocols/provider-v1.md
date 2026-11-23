@@ -443,3 +443,13 @@ CLI 把 `ProviderHostError` 映射成 `rpc-v1.md` §6.2 的字符串码：
       解析后必须落在 `staging_dir` 内并校验 `size`。
 - [ ] 错误区分 `Rpc`（保留进程）与通道错误（回收进程），并把 `code` 透传给上层。
 - [ ] `reload` 全量替换 descriptor 表，删除扩展目录后不留孤儿进程。
+
+---
+
+## 10. v1.1 生产化扩展（向后兼容）
+
+1. **清单 ID 兼容**：`extension.json` 支持 `extensionId`（主仓规范）与 `id` / `name`，优先取 `extensionId`。
+2. **按插件细粒度并发与超时**：每个 `extension_id` 拥有独立进程互斥锁，单个慢插件不阻塞其他插件；所有 stdio RPC 调用强制超时（握手 15s、目录 30s、提交 60s、轮询 30s），超时后终止进程组并回收。
+3. **stderr 脱敏采集**：插件 `stderr` 由后台任务持续排空并经 `Redactor` 脱敏后保留最近环形诊断行，避免管道阻塞或泄露密钥。
+4. **统一凭据注入**：当 `provider.submit` / `provider.catalog` / `provider.status` / `provider.cancel` 携带 `credentialId`（或按 `extensionId` / `providerId` 匹配）时，daemon 从 [`credentials-v1.md`](./credentials-v1.md) 加密金库解封 `apiKey` 与 `baseUrl`，通过每次请求的受控内存参数（`params.credential`）注入插件进程；所有日志与错误返回均经脱敏器过滤。
+5. **长任务持久化（`provider_jobs`）**：`provider.submit` 返回进行中任务（含 `upstreamOperation` / `external_job_id`）时由 `woohaa3-kernel` 持久化；daemon 重启后收到 `provider.status` 可自动恢复任务上下文并继续轮询插件。

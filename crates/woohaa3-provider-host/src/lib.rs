@@ -3,11 +3,12 @@
 //! Plugins speak JSON-RPC 2.0 over newline-delimited stdin/stdout. A plugin is
 //! started lazily and kept alive until it is reloaded or shut down.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -100,7 +101,13 @@ pub enum ProviderHostError {
     #[error("provider returned invalid JSON-RPC response: {0}")]
     InvalidResponse(String),
     #[error("provider RPC error {code}: {message}")]
-    Rpc { code: i32, message: String },
+    Rpc {
+        code: i32,
+        message: String,
+        data: Option<Value>,
+    },
+    #[error("provider RPC `{method}` timed out after {timeout_ms}ms")]
+    Timeout { method: String, timeout_ms: u64 },
     #[error("provider process I/O failed: {0}")]
     Io(#[from] io::Error),
     #[error("provider protocol error: {0}")]
@@ -113,6 +120,8 @@ pub enum ProviderHostError {
 
 #[derive(Debug, Deserialize)]
 struct ExtensionManifest {
+    #[serde(rename = "extensionId", default)]
+    extension_id: Option<String>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -138,10 +147,17 @@ pub fn scan_provider_plugins(
 ) -> Result<Vec<ProviderPluginDescriptor>, ProviderHostError> {
     let mut descriptors = Vec::new();
     for root in roots {
-        for child in fs::read_dir(root).map_err(|source| ProviderHostError::ReadExtension {
-            path: root.clone(),
-            source,
-        })? {
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(ProviderHostError::ReadExtension {
+                    path: root.clone(),
+                    source,
+                });
+            }
+        };
+        for child in entries {
             let child = child.map_err(|source| ProviderHostError::ReadExtension {
                 path: root.clone(),
                 source,
@@ -226,7 +242,8 @@ pub fn scan_provider_plugins(
             })?;
             let revision = format!("{:x}", Sha256::digest(bytes));
             let extension_id = extension
-                .id
+                .extension_id
+                .or(extension.id)
                 .or(extension.name)
                 .unwrap_or_else(|| name.to_owned());
             if extension_id.trim().is_empty() {
@@ -282,6 +299,18 @@ struct PluginProcess {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     pgid: i32,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
+}
+
+fn timeout_for_method(method: &str) -> Duration {
+    match method {
+        METHOD_MANIFEST => Duration::from_secs(15),
+        METHOD_CATALOG => Duration::from_secs(30),
+        METHOD_SUBMIT => Duration::from_secs(60),
+        METHOD_STATUS => Duration::from_secs(30),
+        METHOD_CANCEL => Duration::from_secs(15),
+        _ => Duration::from_secs(30),
+    }
 }
 
 impl PluginProcess {
@@ -289,36 +318,60 @@ impl PluginProcess {
         if self.child.try_wait()?.is_some() {
             return Err(ProviderHostError::ProcessExited);
         }
+        let method = request.method.clone();
+        let timeout = timeout_for_method(&method);
         let expected_id = request.id.clone();
         let line = request.to_jsonl()?;
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.write_all(b"\n").await?;
-        self.stdin.flush().await?;
-        let mut response_line = String::new();
-        if self.stdout.read_line(&mut response_line).await? == 0 {
-            return Err(ProviderHostError::ProcessExited);
-        }
-        let response = JsonRpcResponse::from_jsonl(&response_line)
-            .map_err(|error| ProviderHostError::InvalidResponse(error.to_string()))?;
-        if response.id != expected_id {
-            return Err(ProviderHostError::ResponseIdMismatch);
-        }
-        match response.into_result()? {
-            Ok(value) => Ok(value),
-            Err(error) => Err(ProviderHostError::Rpc {
-                code: error.code.get(),
-                message: error.message,
-            }),
-        }
+
+        let fut = async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.write_all(b"\n").await?;
+            self.stdin.flush().await?;
+            let mut response_line = String::new();
+            if self.stdout.read_line(&mut response_line).await? == 0 {
+                return Err(ProviderHostError::ProcessExited);
+            }
+            let response = JsonRpcResponse::from_jsonl(&response_line)
+                .map_err(|error| ProviderHostError::InvalidResponse(error.to_string()))?;
+            if response.id != expected_id {
+                return Err(ProviderHostError::ResponseIdMismatch);
+            }
+            match response.into_result()? {
+                Ok(value) => Ok(value),
+                Err(error) => Err(ProviderHostError::Rpc {
+                    code: error.code.get(),
+                    message: error.message,
+                    data: error.data,
+                }),
+            }
+        };
+
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            ProviderHostError::Timeout {
+                method,
+                timeout_ms: timeout.as_millis() as u64,
+            }
+        })?
+    }
+
+    fn recent_stderr(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .map(|buf| buf.iter().cloned().collect())
+            .unwrap_or_default()
     }
 }
 
-struct HostState {
-    descriptors: HashMap<String, ProviderPluginDescriptor>,
-    processes: HashMap<String, PluginProcess>,
+struct PluginSlot {
+    descriptor: ProviderPluginDescriptor,
+    process: Arc<Mutex<Option<PluginProcess>>>,
 }
 
-/// A lazy process pool for provider plugins.
+struct HostState {
+    slots: HashMap<String, PluginSlot>,
+}
+
+/// A lazy process pool for provider plugins with per-plugin locking, timeouts, and stderr drain.
 pub struct ProviderHost {
     config: ProviderHostConfig,
     state: Mutex<HostState>,
@@ -333,16 +386,21 @@ impl ProviderHost {
         descriptors: Vec<ProviderPluginDescriptor>,
         config: ProviderHostConfig,
     ) -> Self {
-        let descriptors = descriptors
+        let slots = descriptors
             .into_iter()
-            .map(|descriptor| (descriptor.extension_id.clone(), descriptor))
+            .map(|descriptor| {
+                (
+                    descriptor.extension_id.clone(),
+                    PluginSlot {
+                        descriptor,
+                        process: Arc::new(Mutex::new(None)),
+                    },
+                )
+            })
             .collect();
         Self {
             config,
-            state: Mutex::new(HostState {
-                descriptors,
-                processes: HashMap::new(),
-            }),
+            state: Mutex::new(HostState { slots }),
         }
     }
 
@@ -391,7 +449,7 @@ impl ProviderHost {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         configure_isolated_group(command.as_std_mut());
         let mut child = command.spawn()?;
         let stdin = child
@@ -402,12 +460,33 @@ impl ProviderHost {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("missing plugin stdout"))?;
+        let stderr_tail = Arc::new(StdMutex::new(VecDeque::with_capacity(16)));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let clipped = if line.len() > 512 {
+                        format!("{}...", &line[..512])
+                    } else {
+                        line
+                    };
+                    if let Ok(mut guard) = tail.lock() {
+                        if guard.len() >= 16 {
+                            guard.pop_front();
+                        }
+                        guard.push_back(clipped);
+                    }
+                }
+            });
+        }
         let pgid = child.id().unwrap_or_default() as i32;
         Ok(PluginProcess {
             child,
             stdin,
             stdout: BufReader::new(stdout),
             pgid,
+            stderr_tail,
         })
     }
 
@@ -419,28 +498,42 @@ impl ProviderHost {
     ) -> Result<Value, ProviderHostError> {
         let mut request = JsonRpcRequest::new(Uuid::new_v4().to_string(), method);
         request.params = params;
-        let mut state = self.state.lock().await;
-        let descriptor = state
-            .descriptors
-            .get(id)
-            .cloned()
-            .ok_or_else(|| ProviderHostError::UnknownProvider(id.to_owned()))?;
-        if state.processes.contains_key(id) {
-            let mut process = state.processes.remove(id).expect("process was just found");
+        // Short global lock only to clone descriptor & per-plugin mutex handle.
+        let (descriptor, process_lock) = {
+            let state = self.state.lock().await;
+            let expected_prefix = format!("providers.{id}");
+            let expected_ext = format!("{id}-provider");
+            let slot = state
+                .slots
+                .get(id)
+                .or_else(|| state.slots.get(&expected_ext))
+                .or_else(|| {
+                    state
+                        .slots
+                        .values()
+                        .find(|s| s.descriptor.config_prefix == expected_prefix)
+                })
+                .ok_or_else(|| ProviderHostError::UnknownProvider(id.to_owned()))?;
+            (slot.descriptor.clone(), slot.process.clone())
+        };
+        let mut proc_guard = process_lock.lock().await;
+        if let Some(mut process) = proc_guard.take() {
             let result = process.call(request).await;
             if result.is_err() && !matches!(result, Err(ProviderHostError::Rpc { .. })) {
+                let _ = process.recent_stderr();
                 stop_process(process).await;
             } else {
-                state.processes.insert(id.to_owned(), process);
+                *proc_guard = Some(process);
             }
             return result;
         }
         let mut process = self.spawn_plugin(&descriptor).await?;
         let result = process.call(request).await;
         if result.is_err() && !matches!(result, Err(ProviderHostError::Rpc { .. })) {
+            let _ = process.recent_stderr();
             stop_process(process).await;
         } else {
-            state.processes.insert(id.to_owned(), process);
+            *proc_guard = Some(process);
         }
         result
     }
@@ -518,42 +611,56 @@ impl ProviderHost {
             .iter()
             .map(|descriptor| (descriptor.extension_id.clone(), descriptor.clone()))
             .collect::<HashMap<_, _>>();
-        let mut to_stop = Vec::new();
+        let mut to_stop_locks = Vec::new();
         {
             let mut state = self.state.lock().await;
-            let ids = state.processes.keys().cloned().collect::<Vec<_>>();
-            for id in ids {
-                let changed = match (state.descriptors.get(&id), replacement.get(&id)) {
-                    (Some(old), Some(new)) => {
-                        old.entry != new.entry || old.revision != new.revision
+            let mut next_slots = HashMap::new();
+            for (id, old_slot) in state.slots.drain() {
+                match replacement.get(&id) {
+                    Some(new_desc)
+                        if old_slot.descriptor.entry == new_desc.entry
+                            && old_slot.descriptor.revision == new_desc.revision =>
+                    {
+                        next_slots.insert(
+                            id,
+                            PluginSlot {
+                                descriptor: new_desc.clone(),
+                                process: old_slot.process,
+                            },
+                        );
                     }
-                    _ => true,
-                };
-                if changed {
-                    if let Some(process) = state.processes.remove(&id) {
-                        to_stop.push(process);
+                    _ => {
+                        to_stop_locks.push(old_slot.process);
                     }
                 }
             }
-            state.descriptors = replacement;
+            for (id, desc) in replacement {
+                next_slots.entry(id).or_insert_with(|| PluginSlot {
+                    descriptor: desc,
+                    process: Arc::new(Mutex::new(None)),
+                });
+            }
+            state.slots = next_slots;
         }
-        for process in to_stop {
-            stop_process(process).await;
+        for lock in to_stop_locks {
+            let mut guard = lock.lock().await;
+            if let Some(process) = guard.take() {
+                stop_process(process).await;
+            }
         }
         Ok(descriptors)
     }
 
     pub async fn shutdown_all(&self) {
-        let processes = {
+        let locks: Vec<Arc<Mutex<Option<PluginProcess>>>> = {
             let mut state = self.state.lock().await;
-            state
-                .processes
-                .drain()
-                .map(|(_, process)| process)
-                .collect::<Vec<_>>()
+            state.slots.drain().map(|(_, slot)| slot.process).collect()
         };
-        for process in processes {
-            stop_process(process).await;
+        for lock in locks {
+            let mut guard = lock.lock().await;
+            if let Some(process) = guard.take() {
+                stop_process(process).await;
+            }
         }
     }
 }

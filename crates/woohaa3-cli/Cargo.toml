@@ -28,6 +28,8 @@ woohaa3-workspace.workspace = true
 woohaa3-provider-host.workspace = true
 woohaa3-proc.workspace = true
 woohaa3-engines.workspace = true
+woohaa3-secrets.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

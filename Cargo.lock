@@ -1938,6 +1938,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "flate2",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -1955,6 +1956,7 @@ dependencies = [
  "woohaa3-proc",
  "woohaa3-protocol",
  "woohaa3-provider-host",
+ "woohaa3-secrets",
  "woohaa3-workspace",
 ]
 
@@ -2052,6 +2054,20 @@ dependencies = [
  "uuid",
  "woohaa3-proc",
  "woohaa3-protocol",
+]
+
+[[package]]
+name = "woohaa3-secrets"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

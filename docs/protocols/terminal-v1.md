@@ -44,19 +44,20 @@
     "bearerToken": "<ephemeral-secret>"
   },
   "providerInjection": {
+    "credentialId": "provider:tokenhub",
     "serviceConnectionId": "src-1",
-    "wireApi": "openai-responses",
-    "baseUrl": "https://api.example.com/v1",
-    "apiKey": "<ephemeral-secret>",
-    "model": "gpt-5"
+    "wireApi": "chat-completions",
+    "baseUrl": "https://tokenhub.tencentmaas.com/v1",
+    "apiKey": "<optional-legacy-ephemeral-secret>",
+    "model": "deepseek-v4.1-flash"
   },
   "enableOsc7501Hook": true
 }
 ```
 - `command` 可选：目录内工具缺省由 `terminal_launcher` 解析（优先 `woohaa3-pkg` 已锁定版本，其次本机探测路径）；`toolId === "custom"` 时 `command` 必填且非空。
 - `cwd` 可选：优先使用显式传入的画布工作目录；省略时按 `canvasId` 自动创建并使用 `<stateDir>/canvas-workspaces/<canvasId>`（无 `canvasId` 时使用 `<stateDir>/workspaces/default`），**绝不回退到 daemon 进程所在的代码仓工作目录**。
-- `initialPrompt` / `submitInitialPrompt` 可选：当工具支持原生交互式首轮提示词参数（`agy --prompt-interactive`、`opencode --prompt`、`codex` / `claude` / `codebuddy` 位置参数）且 `submitInitialPrompt !== false` 时直接通过启动参数传入，避免 TUI 启动初期丢弃原始 stdin；其余工具或仅预填场景由 daemon 等待 PTY 首次渲染就绪后以 bracketed paste + 分离 `\r` 安全注入。
-- `providerInjection` 可选：设置时由 `terminal_launcher` 创建受控临时隔离目录，将 `apiKey` 经环境变量注入进程，退出时清理，不改用户全局配置。
+- `initialPrompt` / `submitInitialPrompt` 可选：当工具支持原生交互式首轮提示词参数（`agy --prompt-interactive`、`opencode --prompt`、`dsh-tui -- <prompt>`、`codex` / `claude` / `codebuddy` 位置参数）且 `submitInitialPrompt !== false` 时直接通过启动参数传入，避免 TUI 启动初期丢弃原始 stdin；其余工具或仅预填场景由 daemon 等待 PTY 首次渲染就绪后以 bracketed paste + 分离 `\r` 安全注入。
+- `providerInjection` 可选：优先通过 `credentialId`（或 `serviceConnectionId`）由 daemon 直接从 `woohaa3-secrets` 金库解封 `apiKey`（若未传 `baseUrl` 同步从金库端点按 `wireApi` 解析）；仅在过渡兼容场景下接受调用方传入 `apiKey`。启动时由 `terminal_launcher` 创建受控临时隔离目录，将 `apiKey` 经环境变量注入进程，退出时清理，不改用户全局配置。
 
 响应 `result`：`AgentTerminalSessionView`
 ```json

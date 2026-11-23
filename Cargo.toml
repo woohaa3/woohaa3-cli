@@ -11,6 +11,7 @@ members = [
     "crates/woohaa3-provider-host",
     "crates/woohaa3-proc",
     "crates/woohaa3-engines",
+    "crates/woohaa3-secrets",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ woohaa3-workspace = { path = "crates/woohaa3-workspace" }
 woohaa3-provider-host = { path = "crates/woohaa3-provider-host" }
 woohaa3-proc = { path = "crates/woohaa3-proc" }
 woohaa3-engines = { path = "crates/woohaa3-engines" }
+woohaa3-secrets = { path = "crates/woohaa3-secrets" }
 herdr-core = { path = "vendor/herdr-core/crates/herdr-core" }
 
 # --- 共享第三方依赖（统一版本与 feature，各 crate 用 `x.workspace = true` 继承）---
@@ -40,6 +42,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 libc = "0.2"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
+ring = "0.17"
 base64 = "0.22"
 flate2 = "1"
 tar = "0.4"
